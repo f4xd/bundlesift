@@ -2,13 +2,17 @@ import { TOOL_NAME, TOOL_VERSION } from "@repo/core";
 import { helpText, parseArguments } from "./args.ts";
 import { analyzeCommand, diffCommand, ScopeFileError, type Environment } from "./commands.ts";
 import { EXIT, UsageError } from "./meta.ts";
+import { visible } from "./terminal.ts";
 
 /**
  * Runs the command line tool and returns its exit code. It never calls
  * process.exit and reads nothing from the process directly, so it can be run
  * inside a test.
  */
-export async function main(argv: readonly string[], environment: Environment): Promise<number> {
+export async function main(argv: readonly string[], given: Environment): Promise<number> {
+  // Messages quote file names, addresses and pieces of what was read. None of it reaches a terminal as a
+  // character the terminal would act on.
+  const environment: Environment = { ...given, stderr: (text) => given.stderr(visible(text)) };
   try {
     const args = parseArguments(argv);
     switch (args.command) {

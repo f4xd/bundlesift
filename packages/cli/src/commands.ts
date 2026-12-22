@@ -21,6 +21,7 @@ import { ScopedFetcher } from "./net/fetcher.ts";
 import type { Clock } from "./net/limiter.ts";
 import { requireEmptyDirectory, writeBeautified, writeSourceTrees, writeTextFile } from "./output.ts";
 import { parseScope, ScopeError, type Scope } from "./scope/scope.ts";
+import { plainJson, visible } from "./terminal.ts";
 
 /** Everything the commands touch outside their arguments, so that tests can stand in for it. */
 export interface Environment {
@@ -79,12 +80,18 @@ function analyzeOptions(args: Arguments, environment: Environment): AnalyzeOptio
   return options;
 }
 
-/** Writes the report where the arguments say. */
+/**
+ * Writes the report where the arguments say. The report quotes the analysed
+ * code, which may hold characters that a terminal acts on. They leave the
+ * tool as escapes: JSON escapes in the JSON report, where the data stays the
+ * same, and visible ones in the Markdown summary.
+ */
 async function emit(args: Arguments, environment: Environment, json: unknown, markdown: () => string): Promise<void> {
-  const text = (args.compact ? JSON.stringify(json) : JSON.stringify(json, null, 2)) + "\n";
+  const text = plainJson((args.compact ? JSON.stringify(json) : JSON.stringify(json, null, 2)) + "\n");
+  const summary = (): string => visible(markdown());
   if (args.output !== null) await writeTextFile(path.resolve(environment.cwd, args.output), text);
-  if (args.markdown !== null) await writeTextFile(path.resolve(environment.cwd, args.markdown), markdown());
-  if (args.format === "markdown") environment.stdout(markdown());
+  if (args.markdown !== null) await writeTextFile(path.resolve(environment.cwd, args.markdown), summary());
+  if (args.format === "markdown") environment.stdout(summary());
   else if (args.output === null) environment.stdout(text);
 }
 

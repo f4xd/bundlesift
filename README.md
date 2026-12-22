@@ -84,6 +84,8 @@ The same input gives byte-identical JSON. Lists are ordered by content, not by w
 
 The Markdown summary (`--markdown <file>` or `--format markdown`) shows up to 100 rows per section and points to the JSON for the rest.
 
+The analysed code may hold characters that a terminal acts on, or that do not show: control characters such as the escape that starts a colour or clears the screen, characters that turn the direction of text, zero width characters. None of them leaves the command line tool as it is. In the JSON report they are JSON escapes (`\u001b`), so the data is what it was; in the Markdown summary and in messages they are written out (`\u{1b}`), so that a reader sees that they are there.
+
 ### Secret values
 
 By default a candidate is shown as its first and last characters (`ghp_…q7R8`); values shorter than 12 characters are hidden completely. The same masking is applied to the excerpts of all findings and to any other field a candidate shows up in, such as an address with a token in its query string. `--reveal-secrets` shows values in full. The fingerprint (the start of the SHA-256 of the value) lets two reports be compared without revealing anything. Rebuilt source trees and beautified copies are your own files written as they are; nothing is masked in them.
@@ -159,7 +161,7 @@ programmes:
 
 The full reference, shared with the recon tool, is in [`docs/scope-file.md`](docs/scope-file.md). In short: hosts are compared without regard to case, in their ASCII form, without port or trailing dot; the first programme in the file that includes a host and does not exclude it owns it; a host name never matches an IP entry, because names are not resolved to decide scope; an IPv4-mapped IPv6 address counts as the IPv4 address it stands for.
 
-The file is read strictly, so that it means the same to both tools and a typo cannot change what is in scope. A file with a problem is refused as a whole, the problems are listed with their place, and no request is made. These are errors:
+The file is read strictly, so that it means the same to both tools and a typo cannot change what is in scope. A file with a problem is refused as a whole, the problems are listed with their place (the first hundred, when there are more), and no request is made. These are errors:
 
 - an unknown key at any level, a key that appears twice in one mapping, two programmes with the same name;
 - a missing or unsupported `version`, no programmes, a programme without a name or without an `include` entry;
@@ -170,9 +172,10 @@ The file is read strictly, so that it means the same to both tools and a typo ca
 
 Where the reference says nothing, this tool does the following:
 
-- The file is read as YAML 1.2, so an unquoted `yes`, `no` or `on` is a string and not a truth value. Put entries that start with `*` in quotes, and anything another YAML reader could take for a number or a date. A `%YAML` line that asks for another version, a tag or a directive the reader does not know, a second document in the file and a key that is not a string are errors.
+- The file is read as YAML 1.2, so an unquoted `yes`, `no` or `on` is a string and not a truth value. Put entries that start with `*` in quotes, and anything another YAML reader could take for a number or a date. A `%YAML` line that asks for another version, more than one such line, a tag or a directive the reader does not know, a second document in the file and a key that is not a string are errors.
 - IPv6 addresses are written without brackets, and IPv4 addresses as four decimal numbers. A range of IPv4-mapped addresses (`::ffff:192.0.2.0/124`) is the IPv4 range it stands for, as a single mapped address is. An entry with a control character in it is an error, like one with white space.
 - The name of a programme and `user_agent` must be strings. A blank `user_agent` means the default of the tool.
+- A scope file may be up to 4,194,304 characters long, and may set and use YAML anchors up to 10,000 times in all. Whatever the file holds, reading it takes time in proportion to its length: a value that anchors use in many places is read once.
 - A header value that loads but cannot be sent exactly as it is written, one with a line break or with white space at either end, is never sent in another shape: nothing is requested for that programme, and the report says why. The same goes for a header that the HTTP client of Node sets, drops or refuses by itself: `Keep-Alive`, `Upgrade`, `Expect` and `Sec-Fetch-Mode`.
 - When two names in `headers` differ only by case, or one of them is `User-Agent` or `Accept`, the later one is sent and the earlier one is not.
 - The HTTP client adds headers of its own to every request (`Connection`, `Accept-Language`, `Accept-Encoding`, `Sec-Fetch-Mode`). Next to a conditional header such as `If-None-Match` it adds `Cache-Control` and `Pragma`, and next to `Range` it adds `identity` to `Accept-Encoding`.
