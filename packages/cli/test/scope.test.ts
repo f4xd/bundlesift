@@ -539,6 +539,14 @@ describe("points the reference does not settle, and what this reader does", () =
       ["constructor", "c"],
       ["toString", "t"],
     ]);
+    // Anywhere else such a name is an unknown key like any other, and it changes nothing about the file.
+    expect(problems('__proto__: { version: 1 }\nprogrammes:\n  - name: a\n    include: ["example.com"]')).toEqual([
+      'top level: unknown key "__proto__". Allowed: version, programmes.',
+      "version: missing. This tool reads version 1.",
+    ]);
+    expect(problems(base('    include: ["example.com"]\n    __proto__: { exclude: ["example.com"] }'))).toEqual([
+      'programmes[0]: unknown key "__proto__". Allowed: name, include, exclude, request.',
+    ]);
     // A programme without headers has none, whatever name is asked for.
     const none = parseScope(base('    include: ["example.com"]')).programmes[0]?.request.headers ?? {};
     expect(Object.keys(none)).toEqual([]);
