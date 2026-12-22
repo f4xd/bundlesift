@@ -1,0 +1,164 @@
+import type { Report } from "@repo/core";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { cleanUp, cli } from "./harness.ts";
+
+/**
+ * The same rules with real HTTP: two small servers on 127.0.0.1 and the real
+ * request function. "127.0.0.1" is in scope and "localhost" is not, although
+ * both lead to this machine, because scope is decided on the name and names
+ * are never resolved.
+ */
+interface Stub {
+  server: Server;
+  port: number;
+  requests: Array<{ url: string; headers: IncomingMessage["headers"] }>;
+}
+
+async function start(
+  handler: (
+    request: IncomingMessage,
+    stub: Stub,
+  ) => { status: number; headers?: Record<string, string>; body?: string },
+): Promise<Stub> {
+  const stub: Stub = { server: createServer(), port: 0, requests: [] };
+  stub.server.on("request", (request, response) => {
+    stub.requests.push({ url: request.url ?? "", headers: request.headers });
+    const answer = handler(request, stub);
+    response.writeHead(answer.status, answer.headers ?? {});
+    response.end(answer.body ?? "");
+  });
+  await new Promise<void>((resolve) => stub.server.listen(0, "127.0.0.1", resolve));
+  stub.port = (stub.server.address() as AddressInfo).port;
+  return stub;
+}
+
+let inScope: Stub;
+let outOfScope: Stub;
+
+beforeAll(async () => {
+  outOfScope = await start(() => ({
+    status: 200,
+    headers: { "content-type": "application/javascript" },
+    body: "never();",
+  }));
+  inScope = await start((request, stub) => {
+    const js = { "content-type": "application/javascript" };
+    switch (request.url) {
+      case "/app.js":
+        return { status: 200, headers: js, body: 'fetch("/api/served");\n//# sourceMappingURL=app.js.map' };
+      case "/app.js.map":
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            version: 3,
+            sources: ["src/a.ts"],
+            sourcesContent: ["export {};"],
+            names: [],
+            mappings: "",
+          }),
+        };
+      case "/hop":
+        return { status: 302, headers: { location: "/app.js" } };
+      case "/leaves":
+        return { status: 302, headers: { location: `http://localhost:${outOfScope.port}/evil.js` } };
+      case "/busy":
+        return stub.requests.filter((entry) => entry.url === "/busy").length === 1
+          ? { status: 429, headers: { "retry-after": "1" } }
+          : { status: 200, headers: js, body: 'fetch("/api/after-wait");' };
+      default:
+        return { status: 404, body: "no" };
+    }
+  });
+});
+
+afterAll(async () => {
+  await Promise.all([inScope, outOfScope].map((stub) => new Promise((resolve) => stub.server.close(resolve))));
+});
+
+afterEach(cleanUp);
+
+const SCOPE = [
+  "version: 1",
+  "programmes:",
+  "  - name: local-stub",
+  '    include: ["127.0.0.1"]',
+  "    request:",
+  '      user_agent: "stub-test/1.0"',
+  '      headers: { "X-Research": "stub" }',
+  "      rate_limit: { requests_per_second: 50, concurrency: 2 }",
+].join("\n");
+
+describe("against a local stub server, with real requests", () => {
+  test("in-scope addresses are downloaded with the programme settings; the out-of-scope host is never contacted", async () => {
+    const base = `http://127.0.0.1:${inScope.port}`;
+    const urls = [
+      `${base}/app.js`,
+      `${base}/hop`,
+      `${base}/leaves`,
+      `http://localhost:${outOfScope.port}/direct.js`,
+      `${base}/missing.js`,
+    ];
+    const run = await cli(["--scope", "scope.yaml", "--urls", "urls.txt", "-q"], {
+      fetch: globalThis.fetch,
+      files: { "scope.yaml": SCOPE, "urls.txt": urls.join("\n") },
+    });
+    expect(run.code).toBe(4);
+    const report = JSON.parse(run.stdout) as Report;
+
+    expect(outOfScope.requests).toEqual([]);
+    expect(report.network?.seenNotTouched).toEqual([
+      { url: `http://localhost:${outOfScope.port}/direct.js`, host: "localhost", via: "input", from: null },
+      {
+        url: `http://localhost:${outOfScope.port}/evil.js`,
+        host: "localhost",
+        via: "redirect",
+        from: `${base}/leaves`,
+      },
+    ]);
+    expect(
+      report.network?.downloaded.map((item) => [
+        item.url.replace(base, ""),
+        item.finalUrl.replace(base, ""),
+        item.role,
+      ]),
+    ).toEqual([
+      ["/app.js", "/app.js", "script"],
+      ["/app.js.map", "/app.js.map", "source-map"],
+      ["/app.js.map", "/app.js.map", "source-map"],
+      ["/hop", "/app.js", "script"],
+    ]);
+    expect(report.network?.failed.map((item) => [item.url.replace(base, ""), item.reason, item.status])).toEqual([
+      ["/missing.js", "http-error", 404],
+    ]);
+
+    for (const request of inScope.requests) {
+      expect(request.headers["user-agent"]).toBe("stub-test/1.0");
+      expect(request.headers["x-research"]).toBe("stub");
+      expect(request.headers["cookie"]).toBeUndefined();
+      expect(request.headers["x-forwarded-for"]).toBeUndefined();
+    }
+    // Both scripts have the same content, so they are analysed once.
+    expect(report.files).toHaveLength(1);
+    expect(report.files[0]?.duplicates).toHaveLength(1);
+    expect(report.findings.endpoints.map((endpoint) => endpoint.path)).toEqual(["/api/served"]);
+    expect(report.findings.sourceMaps[0]?.map?.sourcesWithContent).toBe(1);
+  });
+
+  test("a 429 with Retry-After is waited out for real and then retried once", async () => {
+    const started = Date.now();
+    const run = await cli(["--scope", "scope.yaml", `http://127.0.0.1:${inScope.port}/busy`, "-q"], {
+      fetch: globalThis.fetch,
+      clock: "system",
+      files: { "scope.yaml": SCOPE },
+    });
+    expect(run.code).toBe(0);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+    expect(inScope.requests.filter((request) => request.url === "/busy")).toHaveLength(2);
+    expect((JSON.parse(run.stdout) as Report).findings.endpoints.map((endpoint) => endpoint.path)).toEqual([
+      "/api/after-wait",
+    ]);
+  });
+});
