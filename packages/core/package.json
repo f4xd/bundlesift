@@ -1,0 +1,23 @@
+{
+  "name": "@repo/core",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Analysis engine: source text in, report object out. No Node APIs, no network.",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./types": {
+      "types": "./src/types.ts",
+      "default": "./src/types.ts"
+    }
+  },
+  "dependencies": {
+    "acorn": "^8.19.2",
+    "acorn-loose": "^8.5.2"
+  }
+}

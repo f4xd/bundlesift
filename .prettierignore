@@ -1,0 +1,8 @@
+dist/
+coverage/
+package-lock.json
+# The sample is input for the analyser and is laid out by hand.
+packages/web/sample/
+# Copies of shared files that must stay byte-identical to their source.
+packages/cli/test/fixtures/scope-cases.json
+docs/scope-file.md

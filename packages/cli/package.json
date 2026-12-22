@@ -1,0 +1,12 @@
+{
+  "name": "@repo/cli",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Command line: reads files, directories, standard input and URL lists; fetches only what the scope file allows.",
+  "dependencies": {
+    "@repo/core": "0.1.0",
+    "yaml": "^2.9.1"
+  }
+}

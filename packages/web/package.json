@@ -1,0 +1,23 @@
+{
+  "name": "@repo/web",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Browser build: a self-contained Web Worker, a promise-based client and a synthetic sample bundle.",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker.js": "./dist/worker.js",
+    "./sample-bundle.js": "./dist/sample-bundle.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "devDependencies": {
+    "@repo/core": "0.1.0"
+  }
+}
