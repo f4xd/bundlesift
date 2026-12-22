@@ -27,6 +27,13 @@ function problems(text: string): string[] {
   return [];
 }
 
+/** A value from a file as a message shows it: in quotes, with what would not show written as an escape. */
+const shown = (text: string): string =>
+  JSON.stringify(text).replace(
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+    (character) => `\\u{${(character.codePointAt(0) ?? 0).toString(16)}}`,
+  );
+
 /** A one-programme file around the given lines. */
 const base = (extra: string): string => `version: 1\nprogrammes:\n  - name: a\n${extra}`;
 
@@ -189,6 +196,25 @@ describe("matching rules beyond the shared cases", () => {
     expect(scope.match("[::ffff:192.0.2.99]")).toBeNull();
   });
 
+  test("a text with white space or a control character in or around it is not a host", () => {
+    for (const host of [
+      " example.com",
+      "example.com ",
+      "example.com\n",
+      "\texample.com",
+      "example.com\0",
+      "example.com\x1f",
+      "example.com\x7f",
+      "\x01example.com",
+      "192.0.2.1\0",
+      "192.0.2.1 ",
+      "[2001:db8::1]\0",
+    ]) {
+      expect(scope.match(host), JSON.stringify(host)).toBeNull();
+    }
+    expect(scope.match("example.com")?.name).toBe("main");
+  });
+
   test("a name never matches an address entry and names are never resolved", () => {
     expect(scope.match("localhost")).toBeNull();
     expect(scope.match("192.0.2.1.example.org")).toBeNull();
@@ -224,6 +250,15 @@ describe("strictness, rules 9 to 15 of the reference", () => {
       [" example.com", "contains white space"],
       ["example.com ", "contains white space"],
       ["example.com\t", "contains white space"],
+      ["www.example.com\0", "has a control character"],
+      ["\x01www.example.com", "has a control character"],
+      ["www.example.com\x1f", "has a control character"],
+      ["www.example.com\x7f", "has a control character"],
+      ["www.example.com\x85", "has a control character"],
+      ["www.exa\x1bmple.com", "has a control character"],
+      ["*.example.org\0", "has a control character"],
+      ["192.0.2.1\0", "has a control character"],
+      ["192.0.2.0/28\0", "has a control character"],
       ["", "is empty"],
       ["example.com?x=1", "is not a valid host name"],
       ["example.com#top", "is not a valid host name"],
@@ -235,8 +270,9 @@ describe("strictness, rules 9 to 15 of the reference", () => {
       const found = entry(text);
       expect(found, text).toHaveLength(1);
       expect(found[0], text).toContain(reason);
-      // The message quotes the entry exactly as it is in the file.
-      expect(found[0], text).toContain(JSON.stringify(text));
+      // The message quotes the entry as it is in the file, with what would not show written as an escape.
+      expect(found[0], text).toContain(shown(text));
+      expect(found[0], text).not.toMatch(/\p{Cc}/u);
     }
     // The same holds for exclude.
     expect(problems(base('    include: ["example.com"]\n    exclude: ["example.com:8443"]'))).toEqual([
@@ -244,7 +280,7 @@ describe("strictness, rules 9 to 15 of the reference", () => {
     ]);
   });
 
-  test("rule 9: every allowed form loads, and nothing is rewritten on the way", () => {
+  test("rule 9: every allowed form loads, in the form that hosts are compared in", () => {
     const scope = parseScope(
       base(
         '    include: ["Example.COM.", "*.Example.com", "localhost", "198.51.100.0/24", "198.51.100.7", "2001:db8::1", "2001:DB8::/32", "bücher.example"]\n    exclude: []',
@@ -341,6 +377,11 @@ describe("strictness, rules 9 to 15 of the reference", () => {
     expect(problems(base('    include: ["example.com"]\n    name: b'))[0]).toContain(duplicate);
     expect(problems(withRequest('headers: { "X-A": "1", "X-A": "2" }'))[0]).toContain(duplicate);
     expect(problems(withRequest("rate_limit: { concurrency: 1, concurrency: 2 }"))[0]).toContain(duplicate);
+    expect(problems(withRequest('user_agent: "a"\n      user_agent: "b"'))[0]).toContain(duplicate);
+    // The message says where.
+    expect(problems('version: 1\nversion: 1\nprogrammes:\n  - name: a\n    include: ["example.com"]')).toEqual([
+      "A key appears more than once in the same mapping: Map keys must be unique at line 2, column 1.",
+    ]);
     expect(
       problems(
         base('    include: ["example.com"]\n    request: { user_agent: "a" }\n    request: { user_agent: "b" }'),
@@ -493,8 +534,21 @@ describe("strictness, rules 9 to 15 of the reference", () => {
 
 describe("points the reference does not settle, and what this reader does", () => {
   test("values of the wrong type are errors", () => {
-    expect(problems('version: 1\nprogrammes:\n  - name: 7\n    include: ["example.com"]')).toEqual([
-      "programmes[0].name: must be a non-empty string.",
+    for (const name of ["7", "true", '""', '"   "', "[a]"]) {
+      expect(problems(`version: 1\nprogrammes:\n  - name: ${name}\n    include: ["example.com"]`), name).toEqual([
+        "programmes[0].name: must be a non-empty string.",
+      ]);
+    }
+    const versioned = (value: string): string[] =>
+      problems(`version: ${value}\nprogrammes:\n  - name: a\n    include: ["example.com"]`);
+    expect(versioned("[1]")).toEqual(["version: a list is not supported. This tool reads version 1."]);
+    expect(versioned("{ major: 1 }")).toEqual(["version: a mapping is not supported. This tool reads version 1."]);
+    expect(versioned('"1"')).toEqual(['version: "1" is not supported. This tool reads version 1.']);
+    expect(versioned("true")).toEqual(["version: true is not supported. This tool reads version 1."]);
+    // A value that contains itself is described like any other of its kind.
+    expect(versioned("&again [*again]")).toEqual(["version: a list is not supported. This tool reads version 1."]);
+    expect(versioned("&again { inner: *again }")).toEqual([
+      "version: a mapping is not supported. This tool reads version 1.",
     ]);
     expect(problems(withRequest("user_agent: 7"))).toEqual(["programmes[0].request.user_agent: must be a string."]);
     expect(problems(base('    include: ["example.com"]\n    request: []'))).toEqual([
@@ -614,18 +668,40 @@ describe("points the reference does not settle, and what this reader does", () =
       ].join("\n"),
     );
     expect(scope.programmes[1]?.include).toEqual(scope.programmes[0]?.include);
-    const bomb = [
+    // One block shared by many programmes is an ordinary file, however long it is.
+    const shared = [
       "version: 1",
-      "a: &a [x, x, x, x, x, x, x, x, x, x]",
-      "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]",
-      "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]",
-      "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]",
+      "programmes:",
+      '  - name: p0\n    include: ["h0.example.com"]\n    request: &common { user_agent: "name/1.0", headers: { "X-Research": "handle" } }',
+      ...Array.from(
+        { length: 150 },
+        (_, i) => `  - name: p${i + 1}\n    include: ["h${i + 1}.example.com"]\n    request: *common`,
+      ),
     ].join("\n");
-    const refused = problems(bomb);
-    expect(refused).toHaveLength(1);
-    expect(refused[0]).toMatch(/^The file is not valid YAML: .*alias count/);
-    // This is not the mistake of an entry that starts with "*", so the advice for that one is left out.
-    expect(refused[0]).not.toContain("in quotes");
+    const many = parseScope(shared);
+    expect(many.programmes).toHaveLength(151);
+    expect(many.match("h150.example.com")?.request.headers).toEqual({ "X-Research": "handle" });
+
+    // A file that grows without end when its anchors are followed is refused, and quickly.
+    const levels = ["a: &a [x, x, x, x, x, x, x, x, x, x]"];
+    for (const [name, inner] of [..."bcdefgh"].map((letter, i) => [letter, "abcdefg"[i] ?? ""] as const)) {
+      levels.push(`${name}: &${name} [${Array.from({ length: 10 }, () => `*${inner}`).join(", ")}]`);
+    }
+    const bomb = ["version: 1", ...levels, "programmes: *h"].join("\n");
+    const started = Date.now();
+    expect(problems(bomb)).toEqual([
+      "The file repeats its anchors more than 100000 times in all. Write the repeated values out.",
+    ]);
+    // A smaller one of the same kind is read, found wrong in the ordinary way, and costs nothing either.
+    const small = ["version: 1", ...levels.slice(0, 4), "programmes: *d"].join("\n");
+    expect(problems(small)).toEqual([
+      'top level: unknown key "a". Allowed: version, programmes.',
+      'top level: unknown key "b". Allowed: version, programmes.',
+      'top level: unknown key "c". Allowed: version, programmes.',
+      'top level: unknown key "d". Allowed: version, programmes.',
+      ...Array.from({ length: 10 }, (_, i) => `programmes[${i}]: must be a mapping.`),
+    ]);
+    expect(Date.now() - started).toBeLessThan(5000);
     expect(problems(base("    include: &again [*again]"))).toEqual([
       "programmes[0].include[0]: each entry must be a string.",
     ]);
@@ -635,6 +711,20 @@ describe("points the reference does not settle, and what this reader does", () =
     expect(problems(`${base('    include: ["example.com"]')}\n---\nversion: 1\n`)).toEqual([
       "The file holds more than one YAML document. A scope file is a single document.",
     ]);
+    // A file cannot ask for another reading of itself. In YAML 1.1 "1:30" is ninety and "yes" is a truth value.
+    const older = (line: string): string => `%YAML 1.1\n---\n${withRequest(line)}`;
+    for (const line of ["rate_limit: { requests_per_second: 1:30 }", "headers: { X-Flag: yes }", 'user_agent: "x"']) {
+      expect(problems(older(line)), line).toEqual([
+        "The file asks to be read as YAML 1.1. This tool reads YAML 1.2; take the %YAML line out.",
+      ]);
+    }
+    expect(problems(withRequest("rate_limit: { requests_per_second: 1:30 }"))).toEqual([
+      "programmes[0].request.rate_limit.requests_per_second: must be a positive number.",
+    ]);
+    expect(problems(`%YAML 1.2\n---\n${withRequest('user_agent: "x"')}`)).toEqual([]);
+    const newer = problems(`%YAML 1.3\n---\n${withRequest('user_agent: "x"')}`);
+    expect(newer).toHaveLength(1);
+    expect(newer[0]).toContain("The file has something this tool does not read: Unsupported YAML version 1.3");
     // In YAML 1.2 these are strings, not booleans or numbers.
     const scope = parseScope(
       "version: 1\nprogrammes:\n  - name: on\n    include: [no.example.com]\n    request:\n      headers: { X-Flag: yes }",
@@ -682,12 +772,52 @@ describe("validation messages", () => {
   });
 
   test("YAML mistakes are explained", () => {
-    expect(problems("version: 1\nprogrammes: [")[0]).toContain("not valid YAML");
-    expect(problems(base("    include: [*.example.com]"))[0]).toContain('Put entries that start with "*" in quotes.');
+    const unclosed = problems("version: 1\nprogrammes: [");
+    expect(unclosed[0]).toContain("not valid YAML");
+    expect(unclosed[0]).toMatch(/ at line \d+, column \d+/);
+    // The advice about quotes is for entries that start with "*", and for nothing else.
+    expect(unclosed.join(" ")).not.toContain("in quotes");
+    expect(problems(base("    include: [*.example.com]"))).toEqual([
+      'The file is not valid YAML: Unresolved alias (the anchor must be set before the alias): .example.com. Put entries that start with "*" in quotes.',
+    ]);
+    const bare = problems(base("    include: [*]"));
+    expect(bare).toHaveLength(1);
+    expect(bare[0]).toContain('Put entries that start with "*" in quotes.');
+    // Small liberties that many YAML readers take are not taken: a comment needs a space in front of it.
+    expect(problems(base('    include: ["example.com"]#note'))[0]).toContain("not valid YAML");
+    expect(problems(base('    include: ["example.com"] #note'))).toEqual([]);
     expect(problems("- just\n- a list")).toEqual([
       "The scope file must be a mapping with the keys version and programmes.",
     ]);
     expect(problems("")).toEqual(["The scope file must be a mapping with the keys version and programmes."]);
+  });
+
+  test("a message never carries a character that a terminal would act on", () => {
+    const escape = "\x1b[31m";
+    const found = problems(
+      [
+        "version: 1",
+        `"top${escape}": 1`,
+        "programmes:",
+        `  - name: "a${escape}"`,
+        `    include: ["example.com${escape}"]`,
+        "    request:",
+        `      headers: { "X${escape}": "v", "Host${escape}": "v" }`,
+        `  - name: "a${escape}"`,
+        '    include: ["example.org"]',
+      ].join("\n"),
+    );
+    expect(found).toEqual([
+      'top level: unknown key "top\\u001b[31m". Allowed: version, programmes.',
+      'programmes[0].include[0]: "example.com\\u001b[31m" has a control character in it. Entries are bare hosts, wildcards, IP addresses or ranges.',
+      'programmes[0].request.headers: "X\\u001b[31m" is not a valid header name.',
+      'programmes[0].request.headers: "Host\\u001b[31m" is not a valid header name.',
+      'programmes[1].name: "a\\u001b[31m" is already the name of programmes[0].',
+    ]);
+    // Whatever else ends up in a problem is treated the same way.
+    const error = new ScopeError(["a\x1bb", "soft\xadhyphen", "bell\x07", "delete\x7f"]);
+    expect(error.problems).toEqual(["a\\u{1b}b", "soft\\u{ad}hyphen", "bell\\u{7}", "delete\\u{7f}"]);
+    expect([...found, ...error.problems].join(" ")).not.toMatch(/[\p{Cc}\p{Cf}]/u);
   });
 
   test("other entries that are not hosts", () => {

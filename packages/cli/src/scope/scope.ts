@@ -51,13 +51,38 @@ const CLIENT_HEADERS = new Set(["host", "content-length", "transfer-encoding", "
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
+/**
+ * Text for a message, with every character that would not show, or that a
+ * terminal would act on, written as an escape. Problems quote what the file
+ * says, and the file may say anything.
+ */
+function visible(text: string): string {
+  return text.replace(
+    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+    (character) => `\\u{${(character.codePointAt(0) ?? 0).toString(16)}}`,
+  );
+}
+
+/** A value from the file, in quotes, for a message. */
+function quoted(text: string): string {
+  return visible(JSON.stringify(text));
+}
+
+/** What a value is, for a message, when it is not what was asked for. */
+function described(value: unknown): string {
+  if (typeof value === "string") return quoted(value);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return String(value);
+  return Array.isArray(value) ? "a list" : "a mapping";
+}
+
 export class ScopeError extends Error {
   readonly problems: string[];
 
   constructor(problems: string[]) {
-    super(problems.length === 1 ? (problems[0] ?? "") : problems.map((problem) => `- ${problem}`).join("\n"));
+    const shown = problems.map(visible);
+    super(shown.length === 1 ? (shown[0] ?? "") : shown.map((problem) => `- ${problem}`).join("\n"));
     this.name = "ScopeError";
-    this.problems = problems;
+    this.problems = shown;
   }
 }
 
@@ -69,9 +94,10 @@ export type CanonicalHost = { kind: "name"; name: string } | { kind: "ip"; addre
  * the platform does the work, so the host that is checked is read exactly as
  * the host that would be requested.
  */
-export function canonicalHost(raw: string): CanonicalHost | null {
-  const text = raw.trim();
-  if (text.length === 0 || /[\s/?#@\\%]/.test(text)) return null;
+export function canonicalHost(text: string): CanonicalHost | null {
+  // Nothing is trimmed here. The URL parser would drop white space and control characters at the end of
+  // its input without a word, and then a text that is not a host would be read as one.
+  if (text.length === 0 || /[\s/?#@\\%]|\p{Cc}/u.test(text)) return null;
   let hostname: string;
   try {
     hostname = new URL(`http://${text}`).hostname;
@@ -162,7 +188,7 @@ function unknownKeys(
 ): void {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
-      problems.push(`${where}: unknown key "${key}". Allowed: ${allowed.join(", ")}.`);
+      problems.push(`${where}: unknown key ${quoted(key)}. Allowed: ${allowed.join(", ")}.`);
     }
   }
 }
@@ -180,11 +206,12 @@ function readPattern(entry: unknown, where: string, problems: string[]): Pattern
     return null;
   }
   const fail = (reason: string): null => {
-    problems.push(`${where}: ${JSON.stringify(entry)} ${reason}`);
+    problems.push(`${where}: ${quoted(entry)} ${reason}`);
     return null;
   };
   if (entry.length === 0) return fail("is empty.");
   if (/\s/.test(entry)) return fail(`contains white space. ${NOT_AN_ADDRESS}`);
+  if (/\p{Cc}/u.test(entry)) return fail(`has a control character in it. ${NOT_AN_ADDRESS}`);
   if (entry.includes("://")) return fail(`has a scheme. ${NOT_AN_ADDRESS}`);
   if (entry.includes("@")) return fail(`carries credentials. ${NOT_AN_ADDRESS}`);
   if (entry.includes("[") || entry.includes("]")) {
@@ -284,14 +311,14 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
         const lower = name.toLowerCase();
         if (SPOOFING_HEADERS.has(lower)) {
           problems.push(
-            `${where}.headers: "${name}" is refused because it spoofs the origin or identity of a request.`,
+            `${where}.headers: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`,
           );
         } else if (CLIENT_HEADERS.has(lower)) {
-          problems.push(`${where}.headers: "${name}" is refused because the HTTP client sets it itself.`);
+          problems.push(`${where}.headers: ${quoted(name)} is refused because the HTTP client sets it itself.`);
         } else if (!HEADER_NAME.test(name)) {
-          problems.push(`${where}.headers: "${name}" is not a valid header name.`);
+          problems.push(`${where}.headers: ${quoted(name)} is not a valid header name.`);
         } else if (typeof headerValue !== "string") {
-          problems.push(`${where}.headers: the value of "${name}" must be a string. Put it in quotes.`);
+          problems.push(`${where}.headers: the value of ${quoted(name)} must be a string. Put it in quotes.`);
         } else {
           settings.headers[name] = headerValue;
         }
@@ -356,6 +383,14 @@ function firstLine(message: string): string {
   return (message.split("\n")[0] ?? message).replace(/:$/, "");
 }
 
+/**
+ * How often anchors may be repeated in all, counting a repeat inside a repeat
+ * as many times as it comes out. The YAML reader stops at 100 by itself, which
+ * a long file with one shared block can reach; this is far above any file a
+ * person writes and still stops one that grows without end.
+ */
+const MAX_ALIAS_USES = 100_000;
+
 const ALIAS_HINT = ' Put entries that start with "*" in quotes.';
 
 function describeYamlError(code: string, message: string): string {
@@ -378,6 +413,13 @@ export function parseScope(text: string): Scope {
   if (document.errors.length > 0) {
     throw new ScopeError(document.errors.map((error) => describeYamlError(error.code, error.message)));
   }
+  // One reading for every file: YAML 1.2. A "%YAML 1.1" line would make "yes" a truth value and "1:30" ninety.
+  const asked = document.directives?.yaml;
+  if (asked?.explicit === true && asked.version !== "1.2") {
+    throw new ScopeError([
+      `The file asks to be read as YAML ${asked.version}. This tool reads YAML 1.2; take the %YAML line out.`,
+    ]);
+  }
   // What the YAML reader only warns about (a tag or a directive it does not know) is not guessed at either.
   if (document.warnings.length > 0) {
     throw new ScopeError(
@@ -390,10 +432,15 @@ export function parseScope(text: string): Scope {
   if (keys.length > 0) throw new ScopeError(keys);
   let data: unknown;
   try {
-    data = document.toJS();
+    data = document.toJS({ maxAliasCount: MAX_ALIAS_USES });
   } catch (error) {
-    // An unquoted "*.example.com" is read by YAML as a reference to an anchor that does not exist.
     const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith("Excessive alias count")) {
+      throw new ScopeError([
+        `The file repeats its anchors more than ${MAX_ALIAS_USES} times in all. Write the repeated values out.`,
+      ]);
+    }
+    // An unquoted "*.example.com" is read by YAML as a reference to an anchor that does not exist.
     const hint = message.startsWith("Unresolved alias") ? ALIAS_HINT : "";
     throw new ScopeError([`The file is not valid YAML: ${firstLine(message)}.${hint}`]);
   }
@@ -405,7 +452,7 @@ export function parseScope(text: string): Scope {
   if (data["version"] === undefined) {
     problems.push("version: missing. This tool reads version 1.");
   } else if (data["version"] !== 1) {
-    problems.push(`version: ${JSON.stringify(data["version"])} is not supported. This tool reads version 1.`);
+    problems.push(`version: ${described(data["version"])} is not supported. This tool reads version 1.`);
   }
 
   const programmes: Programme[] = [];
@@ -428,7 +475,7 @@ export function parseScope(text: string): Scope {
         // Output is labelled with the programme name, so two programmes cannot share one (rule 12).
         const first = firstUse.get(name);
         if (first === undefined) firstUse.set(name, index);
-        else problems.push(`${where}.name: "${name}" is already the name of programmes[${first}].`);
+        else problems.push(`${where}.name: ${quoted(name)} is already the name of programmes[${first}].`);
       }
       const include = readPatterns(entry["include"], `${where}.include`, true, problems);
       const exclude = readPatterns(entry["exclude"], `${where}.exclude`, false, problems);
