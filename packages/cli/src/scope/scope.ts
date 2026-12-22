@@ -1,4 +1,5 @@
-import { isNode, isScalar, LineCounter, parseDocument, visit, type Document } from "yaml";
+import { isAlias, isMap, isNode, isScalar, LineCounter, parseDocument, visit, type Document } from "yaml";
+import { visibleLine } from "../terminal.ts";
 import { cidrContains, parseCidr, parseIp, type Cidr, type IpAddress } from "./ip.ts";
 
 /**
@@ -51,38 +52,74 @@ const CLIENT_HEADERS = new Set(["host", "content-length", "transfer-encoding", "
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
-/**
- * Text for a message, with every character that would not show, or that a
- * terminal would act on, written as an escape. Problems quote what the file
- * says, and the file may say anything.
- */
-function visible(text: string): string {
-  return text.replace(
-    /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
-    (character) => `\\u{${(character.codePointAt(0) ?? 0).toString(16)}}`,
-  );
-}
+/** How many problems are listed. The rest are counted and not shown. */
+const MAX_PROBLEMS = 100;
+/** How much of one value from the file is quoted in a message, and how long one message may be. */
+const MAX_QUOTED = 200;
+const MAX_PROBLEM_LENGTH = 1000;
 
-/** A value from the file, in quotes, for a message. */
+/** A value from the file, in quotes, for a message. A long one is cut. */
 function quoted(text: string): string {
-  return visible(JSON.stringify(text));
+  if (text.length <= MAX_QUOTED) return visibleLine(JSON.stringify(text));
+  const start = visibleLine(JSON.stringify(text.slice(0, MAX_QUOTED)));
+  return `${start} (the first ${MAX_QUOTED} of ${text.length} characters)`;
 }
 
 /** What a value is, for a message, when it is not what was asked for. */
 function described(value: unknown): string {
   if (typeof value === "string") return quoted(value);
   if (typeof value === "number" || typeof value === "boolean" || value === null) return String(value);
-  return Array.isArray(value) ? "a list" : "a mapping";
+  if (Array.isArray(value)) return "a list";
+  return isMapping(value) ? "a mapping" : "a value of another kind";
 }
 
+/**
+ * Why a scope file was refused. Problems quote what the file says, and the
+ * file may say anything, so no problem carries a character that a terminal
+ * would act on, none is longer than a screen can take, and a file with
+ * thousands of them gets the first hundred and a count of the rest.
+ */
 export class ScopeError extends Error {
   readonly problems: string[];
 
-  constructor(problems: string[]) {
-    const shown = problems.map(visible);
+  constructor(problems: readonly string[], notListed: number = 0) {
+    const shown = problems.slice(0, MAX_PROBLEMS).map((problem) => {
+      const line = visibleLine(problem);
+      return line.length > MAX_PROBLEM_LENGTH ? `${line.slice(0, MAX_PROBLEM_LENGTH)} (cut)` : line;
+    });
+    const more = notListed + Math.max(0, problems.length - MAX_PROBLEMS);
+    if (more > 0) shown.push(`There are ${more} more problems, which are not listed.`);
     super(shown.length === 1 ? (shown[0] ?? "") : shown.map((problem) => `- ${problem}`).join("\n"));
     this.name = "ScopeError";
     this.problems = shown;
+  }
+}
+
+/** The problems found so far. All are counted; only the first ones are kept. */
+class Problems {
+  readonly kept: string[] = [];
+  private count = 0;
+
+  push(problem: string): void {
+    this.count++;
+    if (this.kept.length < MAX_PROBLEMS) this.kept.push(problem);
+  }
+
+  /** The problems of a value that is used in this place too, as an anchor allows. */
+  repeat(where: string, found: Problems): void {
+    for (const problem of found.kept) {
+      if (this.kept.length >= MAX_PROBLEMS) break;
+      this.kept.push(where + problem);
+    }
+    this.count += found.count;
+  }
+
+  get any(): boolean {
+    return this.count > 0;
+  }
+
+  error(): ScopeError {
+    return new ScopeError(this.kept, this.count - this.kept.length);
   }
 }
 
@@ -184,7 +221,7 @@ function unknownKeys(
   value: Record<string, unknown>,
   allowed: readonly string[],
   where: string,
-  problems: string[],
+  problems: Problems,
 ): void {
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
@@ -198,17 +235,11 @@ const NOT_AN_ADDRESS = "Entries are bare hosts, wildcards, IP addresses or range
 /**
  * Reads one include or exclude entry: a bare host, a wildcard, an IP address
  * or a CIDR range (rule 9). Nothing is trimmed or repaired; an entry that is
- * anything else is an error.
+ * anything else is an error, and the answer is then what is wrong with it.
  */
-function readPattern(entry: unknown, where: string, problems: string[]): Pattern | null {
-  if (typeof entry !== "string") {
-    problems.push(`${where}: each entry must be a string.`);
-    return null;
-  }
-  const fail = (reason: string): null => {
-    problems.push(`${where}: ${quoted(entry)} ${reason}`);
-    return null;
-  };
+function readPattern(entry: unknown): Pattern | string {
+  if (typeof entry !== "string") return "each entry must be a string.";
+  const fail = (reason: string): string => `${quoted(entry)} ${reason}`;
   if (entry.length === 0) return fail("is empty.");
   if (/\s/.test(entry)) return fail(`contains white space. ${NOT_AN_ADDRESS}`);
   if (/\p{Cc}/u.test(entry)) return fail(`has a control character in it. ${NOT_AN_ADDRESS}`);
@@ -255,8 +286,18 @@ function readPattern(entry: unknown, where: string, problems: string[]): Pattern
   return wildcard ? { kind: "wildcard", suffix: canonical.name } : { kind: "host", host: canonical.name };
 }
 
+/**
+ * What was read from a list or a request block, kept by the value itself. An
+ * anchor lets a file use one value in many places; it is then read once, so
+ * that a small file cannot ask for the work of a very large one.
+ */
+interface Seen {
+  lists: WeakMap<object, { patterns: Pattern[]; found: Problems }>;
+  requests: WeakMap<object, { settings: RequestSettings; found: Problems }>;
+}
+
 /** include and exclude are lists of strings. A key with no value is an error, not an empty list (rule 11). */
-function readPatterns(value: unknown, where: string, required: boolean, problems: string[]): Pattern[] {
+function readPatterns(value: unknown, where: string, required: boolean, problems: Problems, seen: Seen): Pattern[] {
   if (value === undefined && !required) return [];
   if (!Array.isArray(value)) {
     problems.push(
@@ -272,53 +313,59 @@ function readPatterns(value: unknown, where: string, required: boolean, problems
     problems.push(`${where}: must list at least one entry.`);
     return [];
   }
-  const out: Pattern[] = [];
-  value.forEach((entry: unknown, index) => {
-    const pattern = readPattern(entry, `${where}[${index}]`, problems);
-    if (pattern !== null) out.push(pattern);
-  });
-  return out;
+  let read = seen.lists.get(value);
+  if (read === undefined) {
+    const patterns: Pattern[] = [];
+    const found = new Problems();
+    value.forEach((entry: unknown, index) => {
+      const result = readPattern(entry);
+      if (typeof result === "string") found.push(`[${index}]: ${result}`);
+      else patterns.push(result);
+    });
+    read = { patterns, found };
+    seen.lists.set(value, read);
+  }
+  problems.repeat(where, read.found);
+  return read.patterns;
 }
 
-function readRequest(value: unknown, where: string, problems: string[]): RequestSettings {
-  const settings: RequestSettings = {
+function defaultRequest(): RequestSettings {
+  return {
     userAgent: null,
     // No prototype: any valid header name is then an ordinary key, "__proto__" and "constructor" included.
     headers: Object.create(null) as Record<string, string>,
     requestsPerSecond: DEFAULT_REQUESTS_PER_SECOND,
     concurrency: DEFAULT_CONCURRENCY,
   };
-  if (value === undefined) return settings;
-  if (!isMapping(value)) {
-    problems.push(`${where}: must be a mapping.`);
-    return settings;
-  }
-  unknownKeys(value, ["user_agent", "headers", "rate_limit"], where, problems);
+}
+
+/** Reads the request block of a programme. Problems are written from the block inwards, without its place. */
+function readRequestBlock(value: Record<string, unknown>, found: Problems): RequestSettings {
+  const settings = defaultRequest();
+  unknownKeys(value, ["user_agent", "headers", "rate_limit"], "", found);
 
   const userAgent = value["user_agent"];
   if (userAgent !== undefined) {
-    if (typeof userAgent !== "string") problems.push(`${where}.user_agent: must be a string.`);
+    if (typeof userAgent !== "string") found.push(".user_agent: must be a string.");
     else settings.userAgent = userAgent;
   }
 
   const headers = value["headers"];
   if (headers !== undefined) {
     if (!isMapping(headers)) {
-      problems.push(`${where}.headers: must be a mapping of header names to values.`);
+      found.push(".headers: must be a mapping of header names to values.");
     } else {
       for (const [name, headerValue] of Object.entries(headers)) {
         // Header names are compared without regard to case.
         const lower = name.toLowerCase();
         if (SPOOFING_HEADERS.has(lower)) {
-          problems.push(
-            `${where}.headers: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`,
-          );
+          found.push(`.headers: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`);
         } else if (CLIENT_HEADERS.has(lower)) {
-          problems.push(`${where}.headers: ${quoted(name)} is refused because the HTTP client sets it itself.`);
+          found.push(`.headers: ${quoted(name)} is refused because the HTTP client sets it itself.`);
         } else if (!HEADER_NAME.test(name)) {
-          problems.push(`${where}.headers: ${quoted(name)} is not a valid header name.`);
+          found.push(`.headers: ${quoted(name)} is not a valid header name.`);
         } else if (typeof headerValue !== "string") {
-          problems.push(`${where}.headers: the value of ${quoted(name)} must be a string. Put it in quotes.`);
+          found.push(`.headers: the value of ${quoted(name)} must be a string. Put it in quotes.`);
         } else {
           settings.headers[name] = headerValue;
         }
@@ -329,14 +376,14 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
   const rateLimit = value["rate_limit"];
   if (rateLimit !== undefined) {
     if (!isMapping(rateLimit)) {
-      problems.push(`${where}.rate_limit: must be a mapping.`);
+      found.push(".rate_limit: must be a mapping.");
     } else {
-      unknownKeys(rateLimit, ["requests_per_second", "concurrency"], `${where}.rate_limit`, problems);
+      unknownKeys(rateLimit, ["requests_per_second", "concurrency"], ".rate_limit", found);
       // A rate may be fractional; the number of requests in flight may not (rule 14).
       const rate = rateLimit["requests_per_second"];
       if (rate !== undefined) {
         if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
-          problems.push(`${where}.rate_limit.requests_per_second: must be a positive number.`);
+          found.push(".rate_limit.requests_per_second: must be a positive number.");
         } else {
           settings.requestsPerSecond = rate;
         }
@@ -344,7 +391,7 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
       const concurrency = rateLimit["concurrency"];
       if (concurrency !== undefined) {
         if (typeof concurrency !== "number" || !Number.isInteger(concurrency) || concurrency <= 0) {
-          problems.push(`${where}.rate_limit.concurrency: must be a positive whole number.`);
+          found.push(".rate_limit.concurrency: must be a positive whole number.");
         } else {
           settings.concurrency = concurrency;
         }
@@ -354,28 +401,63 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
   return settings;
 }
 
+function readRequest(value: unknown, where: string, problems: Problems, seen: Seen): RequestSettings {
+  if (value === undefined) return defaultRequest();
+  if (!isMapping(value)) {
+    problems.push(`${where}: must be a mapping.`);
+    return defaultRequest();
+  }
+  let read = seen.requests.get(value);
+  if (read === undefined) {
+    const found = new Problems();
+    read = { settings: readRequestBlock(value, found), found };
+    seen.requests.set(value, read);
+  }
+  problems.repeat(where, read.found);
+  return read.settings;
+}
+
 /**
- * Every key of every mapping must be a string. A number or a truth value used
- * as a key would otherwise be turned into text without a word, and two keys
- * that are different in YAML (1 and "1") would become one.
+ * What is checked on the YAML document itself, before it is turned into data.
+ *
+ * Every key of every mapping must be a string, and no mapping may have a key
+ * twice (rule 12). A number or a truth value used as a key would otherwise be
+ * turned into text without a word, and two keys that are different in YAML
+ * (1 and "1") would become one. The YAML reader can look for double keys by
+ * itself, but it compares each key with all the keys before it, which takes
+ * minutes for a mapping of a hundred thousand keys.
+ *
+ * Anchors are counted as well, see MAX_ALIAS_USES.
  */
-function keyProblems(document: Document, lines: LineCounter): string[] {
-  const problems: string[] = [];
-  visit(document, {
-    Pair(_index, pair) {
+function readStructure(document: Document, lines: LineCounter): { problems: Problems; anchors: number } {
+  const problems = new Problems();
+  let anchors = 0;
+  const place = (node: unknown): string => {
+    const start = isNode(node) ? node.range?.[0] : undefined;
+    return start === undefined ? "" : ` at line ${lines.linePos(start).line}`;
+  };
+  visit(document, (_index, node) => {
+    if (isAlias(node) || (isNode(node) && node.anchor !== undefined)) anchors++;
+    if (!isMap(node)) return;
+    const names = new Set<string>();
+    for (const pair of node.items) {
       const key: unknown = pair.key;
-      if (isScalar(key) && typeof key.value === "string") return;
-      const start = isNode(key) ? key.range?.[0] : undefined;
-      const place = start === undefined ? "" : ` at line ${lines.linePos(start).line}`;
+      if (isScalar(key) && typeof key.value === "string") {
+        if (names.has(key.value)) {
+          problems.push(`A key appears more than once in the same mapping: ${quoted(key.value)}${place(key)}.`);
+        }
+        names.add(key.value);
+        continue;
+      }
       const written = isScalar(key) ? (key.source ?? "") : "";
       problems.push(
         written.length > 0
-          ? `Keys must be strings, and ${written}${place} is not one. Put it in quotes if it is meant as a name.`
-          : `Keys must be strings, and the key${place} is not one.`,
+          ? `Keys must be strings, and ${written.slice(0, MAX_QUOTED)}${place(key)} is not one. Put it in quotes if it is meant as a name.`
+          : `Keys must be strings, and the key${place(key)} is not one.`,
       );
-    },
+    }
   });
-  return problems;
+  return { problems, anchors };
 }
 
 /** The first line of a message of the YAML reader. The lines after it only show the place in the file again. */
@@ -384,34 +466,90 @@ function firstLine(message: string): string {
 }
 
 /**
- * How often anchors may be repeated in all, counting a repeat inside a repeat
- * as many times as it comes out. The YAML reader stops at 100 by itself, which
- * a long file with one shared block can reach; this is far above any file a
- * person writes and still stops one that grows without end.
+ * How often a file may set and use anchors, and how often they may be
+ * repeated in all, counting a repeat inside a repeat as many times as it
+ * comes out. The YAML reader stops at 100 repeats by itself, which a long
+ * file with one shared block can reach. Ten thousand is above any file a
+ * person writes. It still stops a file that grows without end, and it keeps
+ * the YAML reader, which looks up every use of an anchor from the start of
+ * the file, within about a second.
  */
-const MAX_ALIAS_USES = 100_000;
+const MAX_ALIAS_USES = 10_000;
+
+/** The longest file that is read, in characters. A scope file is some thousands of lines at most. */
+const MAX_SCOPE_LENGTH = 4 * 1024 * 1024;
 
 const ALIAS_HINT = ' Put entries that start with "*" in quotes.';
 
-function describeYamlError(code: string, message: string): string {
-  if (code === "DUPLICATE_KEY") return `A key appears more than once in the same mapping: ${firstLine(message)}.`;
-  if (code === "MULTIPLE_DOCS") return "The file holds more than one YAML document. A scope file is a single document.";
-  const hint = code === "BAD_ALIAS" ? ALIAS_HINT : "";
-  return `The file is not valid YAML: ${firstLine(message)}.${hint}`;
+/**
+ * What the YAML reader found, with its place. The reader can add the place
+ * and a piece of the file to every message by itself, but it copies the whole
+ * line each time, which takes minutes when thousands of mistakes stand on one
+ * long line. Here the place is added to the messages that are shown.
+ */
+function atPlace(found: { message: string; pos: [number, number] }, lines: LineCounter): string {
+  const { line, col } = lines.linePos(found.pos[0]);
+  return `${firstLine(found.message)} at line ${line}, column ${col}`;
+}
+
+function describeYamlError(
+  error: { code: string; message: string; pos: [number, number] },
+  lines: LineCounter,
+): string {
+  if (error.code === "MULTIPLE_DOCS") {
+    return "The file holds more than one YAML document. A scope file is a single document.";
+  }
+  if (error.message.includes("call stack")) return TOO_DEEP;
+  const hint = error.code === "BAD_ALIAS" ? ALIAS_HINT : "";
+  return `The file is not valid YAML: ${atPlace(error, lines)}.${hint}`;
+}
+
+/** How many %YAML lines stand in front of the document. YAML allows one. */
+function yamlLines(text: string): number {
+  let count = 0;
+  const lines = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split(/\r\n|\r|\n/);
+  for (const line of lines) {
+    if (/^---(?:\s|$)/.test(line)) break;
+    if (/^%YAML(?:\s|$)/.test(line)) count++;
+  }
+  return count;
 }
 
 /**
- * Parses and validates a scope file. Every problem is collected and reported
+ * Parses and validates a scope file. The problems are collected and reported
  * together. The reader refuses what the shared reference refuses and repairs
  * nothing: unknown keys, duplicate keys, keys with no value and values of the
  * wrong type are errors at every level, so that a typo cannot silently change
  * what is in scope, and so that a file means the same to both tools.
+ *
+ * Whatever the text, the answer is a scope or a ScopeError, at a cost that
+ * grows with the size of the file and not faster.
  */
 export function parseScope(text: string): Scope {
+  try {
+    return readScope(text);
+  } catch (error) {
+    // Thousands of levels of nesting run the YAML reader, or this one, out of stack. That is a fault of the file.
+    if (error instanceof RangeError) throw new ScopeError([TOO_DEEP]);
+    throw error;
+  }
+}
+
+const TOO_DEEP = "The file is nested too deeply to be read.";
+
+function readScope(text: string): Scope {
+  if (text.length > MAX_SCOPE_LENGTH) {
+    throw new ScopeError([
+      `The file is ${text.length} characters long. This tool reads scope files of up to ${MAX_SCOPE_LENGTH} characters.`,
+    ]);
+  }
   const lines = new LineCounter();
-  const document = parseDocument(text, { uniqueKeys: true, strict: true, prettyErrors: true, lineCounter: lines });
+  // Double keys are looked for in readStructure, which says why the YAML reader is not asked to.
+  const document = parseDocument(text, { uniqueKeys: false, strict: true, prettyErrors: false, lineCounter: lines });
   if (document.errors.length > 0) {
-    throw new ScopeError(document.errors.map((error) => describeYamlError(error.code, error.message)));
+    const shown = document.errors.slice(0, MAX_PROBLEMS).map((error) => describeYamlError(error, lines));
+    // The YAML reader says some things once for every level it had to give up on.
+    throw new ScopeError([...new Set(shown)], Math.max(0, document.errors.length - MAX_PROBLEMS));
   }
   // One reading for every file: YAML 1.2. A "%YAML 1.1" line would make "yes" a truth value and "1:30" ninety.
   const asked = document.directives?.yaml;
@@ -420,31 +558,35 @@ export function parseScope(text: string): Scope {
       `The file asks to be read as YAML ${asked.version}. This tool reads YAML 1.2; take the %YAML line out.`,
     ]);
   }
+  if (yamlLines(text) > 1) {
+    throw new ScopeError(["The file has more than one %YAML line. YAML allows one, and this tool reads YAML 1.2."]);
+  }
   // What the YAML reader only warns about (a tag or a directive it does not know) is not guessed at either.
   if (document.warnings.length > 0) {
     throw new ScopeError(
-      document.warnings.map(
-        (warning) => `The file has something this tool does not read: ${firstLine(warning.message)}.`,
-      ),
+      document.warnings
+        .slice(0, MAX_PROBLEMS)
+        .map((warning) => `The file has something this tool does not read: ${atPlace(warning, lines)}.`),
+      Math.max(0, document.warnings.length - MAX_PROBLEMS),
     );
   }
-  const keys = keyProblems(document, lines);
-  if (keys.length > 0) throw new ScopeError(keys);
+  const structure = readStructure(document, lines);
+  if (structure.problems.any) throw structure.problems.error();
+  const tooManyAnchors = [
+    `The file sets and uses anchors more than ${MAX_ALIAS_USES} times in all. Write the repeated values out.`,
+  ];
+  if (structure.anchors > MAX_ALIAS_USES) throw new ScopeError(tooManyAnchors);
   let data: unknown;
   try {
     data = document.toJS({ maxAliasCount: MAX_ALIAS_USES });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (message.startsWith("Excessive alias count")) {
-      throw new ScopeError([
-        `The file repeats its anchors more than ${MAX_ALIAS_USES} times in all. Write the repeated values out.`,
-      ]);
-    }
+    if (message.startsWith("Excessive alias count")) throw new ScopeError(tooManyAnchors);
     // An unquoted "*.example.com" is read by YAML as a reference to an anchor that does not exist.
     const hint = message.startsWith("Unresolved alias") ? ALIAS_HINT : "";
     throw new ScopeError([`The file is not valid YAML: ${firstLine(message)}.${hint}`]);
   }
-  const problems: string[] = [];
+  const problems = new Problems();
   if (!isMapping(data))
     throw new ScopeError(["The scope file must be a mapping with the keys version and programmes."]);
   unknownKeys(data, ["version", "programmes"], "top level", problems);
@@ -457,6 +599,7 @@ export function parseScope(text: string): Scope {
 
   const programmes: Programme[] = [];
   const firstUse = new Map<string, number>();
+  const seen: Seen = { lists: new WeakMap(), requests: new WeakMap() };
   const list = data["programmes"];
   if (!Array.isArray(list) || list.length === 0) {
     problems.push("programmes: must list at least one programme.");
@@ -477,13 +620,13 @@ export function parseScope(text: string): Scope {
         if (first === undefined) firstUse.set(name, index);
         else problems.push(`${where}.name: ${quoted(name)} is already the name of programmes[${first}].`);
       }
-      const include = readPatterns(entry["include"], `${where}.include`, true, problems);
-      const exclude = readPatterns(entry["exclude"], `${where}.exclude`, false, problems);
-      const request = readRequest(entry["request"], `${where}.request`, problems);
+      const include = readPatterns(entry["include"], `${where}.include`, true, problems, seen);
+      const exclude = readPatterns(entry["exclude"], `${where}.exclude`, false, problems, seen);
+      const request = readRequest(entry["request"], `${where}.request`, problems, seen);
       programmes.push({ name: typeof name === "string" ? name : "", include, exclude, request });
     });
   }
 
-  if (problems.length > 0) throw new ScopeError(problems);
+  if (problems.any) throw problems.error();
   return new Scope(programmes);
 }

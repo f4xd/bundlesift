@@ -380,8 +380,24 @@ describe("strictness, rules 9 to 15 of the reference", () => {
     expect(problems(withRequest('user_agent: "a"\n      user_agent: "b"'))[0]).toContain(duplicate);
     // The message says where.
     expect(problems('version: 1\nversion: 1\nprogrammes:\n  - name: a\n    include: ["example.com"]')).toEqual([
-      "A key appears more than once in the same mapping: Map keys must be unique at line 2, column 1.",
+      'A key appears more than once in the same mapping: "version" at line 2.',
     ]);
+    // Every double key in the file is reported, each in its place. A key in quotes is the same key.
+    expect(
+      problems(
+        'version: 1\nprogrammes:\n  - name: a\n    "name": b\n    include: ["example.com"]\n    include: ["example.org"]\n    request: { headers: { "X-A": "1", X-A: "2" } }',
+      ),
+    ).toEqual([
+      'A key appears more than once in the same mapping: "name" at line 4.',
+      'A key appears more than once in the same mapping: "include" at line 6.',
+      'A key appears more than once in the same mapping: "X-A" at line 7.',
+    ]);
+    // The same key in two different mappings is fine.
+    expect(
+      problems(
+        'version: 1\nprogrammes:\n  - name: a\n    include: ["example.com"]\n  - name: b\n    include: ["example.org"]',
+      ),
+    ).toEqual([]);
     expect(
       problems(
         base('    include: ["example.com"]\n    request: { user_agent: "a" }\n    request: { user_agent: "b" }'),
@@ -550,6 +566,12 @@ describe("points the reference does not settle, and what this reader does", () =
     expect(versioned("&again { inner: *again }")).toEqual([
       "version: a mapping is not supported. This tool reads version 1.",
     ]);
+    // A date, a set or binary data is none of these.
+    for (const other of ["!!timestamp 2026-01-01", "!!set { a }", "!!binary AQ=="]) {
+      expect(versioned(other), other).toEqual([
+        "version: a value of another kind is not supported. This tool reads version 1.",
+      ]);
+    }
     expect(problems(withRequest("user_agent: 7"))).toEqual(["programmes[0].request.user_agent: must be a string."]);
     expect(problems(base('    include: ["example.com"]\n    request: []'))).toEqual([
       "programmes[0].request: must be a mapping.",
@@ -669,30 +691,38 @@ describe("points the reference does not settle, and what this reader does", () =
     );
     expect(scope.programmes[1]?.include).toEqual(scope.programmes[0]?.include);
     // One block shared by many programmes is an ordinary file, however long it is.
-    const shared = [
-      "version: 1",
-      "programmes:",
-      '  - name: p0\n    include: ["h0.example.com"]\n    request: &common { user_agent: "name/1.0", headers: { "X-Research": "handle" } }',
-      ...Array.from(
-        { length: 150 },
-        (_, i) => `  - name: p${i + 1}\n    include: ["h${i + 1}.example.com"]\n    request: *common`,
-      ),
-    ].join("\n");
-    const many = parseScope(shared);
-    expect(many.programmes).toHaveLength(151);
-    expect(many.match("h150.example.com")?.request.headers).toEqual({ "X-Research": "handle" });
+    const sharing = (programmes: number): string =>
+      [
+        "version: 1",
+        "programmes:",
+        '  - name: p0\n    include: &hosts ["h0.example.com"]\n    request: &common { user_agent: "name/1.0", headers: { "X-Research": "handle" } }',
+        ...Array.from(
+          { length: programmes },
+          (_, i) => `  - name: p${i + 1}\n    include: *hosts\n    request: *common`,
+        ),
+      ].join("\n");
+    const many = parseScope(sharing(1500));
+    expect(many.programmes).toHaveLength(1501);
+    expect(many.programmes[1500]?.request.headers).toEqual({ "X-Research": "handle" });
+    // A value used in many places is read once, and every place gets the same result.
+    expect(many.programmes[1500]?.include).toBe(many.programmes[0]?.include);
+    expect(many.programmes[1500]?.request).toBe(many.programmes[0]?.request);
 
-    // A file that grows without end when its anchors are followed is refused, and quickly.
+    const tooMany = "The file sets and uses anchors more than 10000 times in all. Write the repeated values out.";
+    // More uses than that are refused, whether they are of one anchor or of many.
+    expect(problems(sharing(5000))).toEqual([tooMany]);
+    expect(problems(base(`    include: [&h "example.com"${", *h".repeat(10_000)}]`))).toEqual([tooMany]);
+    const pairs = Array.from({ length: 5001 }, (_, i) => `&a${i} "h${i}.example.com", *a${i}`).join(", ");
+    expect(problems(base(`    include: [${pairs}]`))).toEqual([tooMany]);
+    expect(problems(base(`    include: [&h "example.com"${", *h".repeat(3000)}]`))).toEqual([]);
+
+    // A file that grows without end when its anchors are followed is refused too, although it names few.
     const levels = ["a: &a [x, x, x, x, x, x, x, x, x, x]"];
     for (const [name, inner] of [..."bcdefgh"].map((letter, i) => [letter, "abcdefg"[i] ?? ""] as const)) {
       levels.push(`${name}: &${name} [${Array.from({ length: 10 }, () => `*${inner}`).join(", ")}]`);
     }
-    const bomb = ["version: 1", ...levels, "programmes: *h"].join("\n");
-    const started = Date.now();
-    expect(problems(bomb)).toEqual([
-      "The file repeats its anchors more than 100000 times in all. Write the repeated values out.",
-    ]);
-    // A smaller one of the same kind is read, found wrong in the ordinary way, and costs nothing either.
+    expect(problems(["version: 1", ...levels, "programmes: *h"].join("\n"))).toEqual([tooMany]);
+    // A smaller one of the same kind is read and found wrong in the ordinary way.
     const small = ["version: 1", ...levels.slice(0, 4), "programmes: *d"].join("\n");
     expect(problems(small)).toEqual([
       'top level: unknown key "a". Allowed: version, programmes.',
@@ -701,10 +731,121 @@ describe("points the reference does not settle, and what this reader does", () =
       'top level: unknown key "d". Allowed: version, programmes.',
       ...Array.from({ length: 10 }, (_, i) => `programmes[${i}]: must be a mapping.`),
     ]);
-    expect(Date.now() - started).toBeLessThan(5000);
     expect(problems(base("    include: &again [*again]"))).toEqual([
       "programmes[0].include[0]: each entry must be a string.",
     ]);
+  });
+
+  test("a small file cannot ask for the work of a very large one", () => {
+    const started = Date.now();
+    // Each of these is a few hundred kilobytes at most. Read the simple way, each takes minutes or gigabytes.
+    const shapes: Array<[label: string, text: string, first: string]> = [
+      [
+        "a list of a thousand entries shared by thousands of programmes",
+        [
+          "version: 1",
+          "programmes:",
+          `  - name: p0\n    include: &l [${Array.from({ length: 1000 }, (_, i) => `"h${i}.example.com"`).join(", ")}]`,
+          ...Array.from({ length: 9000 }, (_, i) => `  - name: p${i + 1}\n    include: *l`),
+        ].join("\n"),
+        "",
+      ],
+      [
+        "three hundred wrong entries in a programme that is repeated thousands of times",
+        `version: 1\nprogrammes:\n  - &p { name: a, include: [${Array(300).fill('"a b"').join(", ")}] }\n${"  - *p\n".repeat(5000)}`,
+        'programmes[0].include[0]: "a b" contains white space.',
+      ],
+      [
+        "a very long name in a programme that is repeated thousands of times",
+        `version: 1\nprogrammes:\n  - &p { name: "${"n".repeat(100_000)}", include: ["example.com"] }\n${"  - *p\n".repeat(5500)}`,
+        'programmes[1].name: "nnnnnnnn',
+      ],
+      [
+        "a mapping with a hundred thousand keys",
+        withRequest(`headers:\n${Array.from({ length: 100_000 }, (_, i) => `        X-H${i}: "v"`).join("\n")}`),
+        "",
+      ],
+      [
+        "a hundred thousand keys that are not strings",
+        withRequest(`headers:\n${Array.from({ length: 100_000 }, (_, i) => `        ${i}: "v"`).join("\n")}`),
+        "Keys must be strings, and 0 at line 7 is not one.",
+      ],
+      [
+        "fifty thousand unknown tags on one line",
+        base(`    include: [${Array(50_000).fill('!x "example.com"').join(", ")}]`),
+        "The file has something this tool does not read: Unresolved tag: !x at line 4, column 15.",
+      ],
+      [
+        "a hundred thousand mistakes on one line",
+        base(`    include: [${Array(100_000).fill('"a" "b"').join(", ")}]`),
+        "The file is not valid YAML: Missing , or : between flow sequence items at line 4, column 19.",
+      ],
+    ];
+    for (const [label, text, first] of shapes) {
+      expect(text.length, label).toBeLessThan(4 * 1024 * 1024);
+      const found = problems(text);
+      if (first === "") {
+        expect(found, label).toEqual([]);
+        continue;
+      }
+      expect(found[0], label).toContain(first);
+      // The first hundred problems and a count of the rest, each of a length a person can read.
+      expect(found, label).toHaveLength(101);
+      expect(found[100], label).toMatch(/^There are \d+ more problems, which are not listed\.$/);
+      expect(Math.max(...found.map((problem) => problem.length)), label).toBeLessThan(1100);
+    }
+    // Generous, for a slow machine: the simple way takes minutes for some of these.
+    expect(Date.now() - started).toBeLessThan(60_000);
+  });
+
+  test("limits: the length of the file, of a quoted value and of the list of problems", () => {
+    const padded = (length: number): string => {
+      const file = base('    include: ["example.com"]\n# ');
+      return file + "x".repeat(length - file.length);
+    };
+    expect(problems(padded(4 * 1024 * 1024))).toEqual([]);
+    expect(problems(padded(4 * 1024 * 1024 + 1))).toEqual([
+      "The file is 4194305 characters long. This tool reads scope files of up to 4194304 characters.",
+    ]);
+
+    const long = `${"a".repeat(300)} ${"b".repeat(199)}`;
+    expect(problems(base(`    include: ["${long}"]`))).toEqual([
+      `programmes[0].include[0]: "${"a".repeat(200)}" (the first 200 of 500 characters) contains white space. Entries are bare hosts, wildcards, IP addresses or ranges.`,
+    ]);
+
+    const wrong = problems(
+      base(`    include: [${Array.from({ length: 250 }, (_, i) => `"h${i}.example.com:8443"`).join(", ")}]`),
+    );
+    expect(wrong).toHaveLength(101);
+    expect(wrong[0]).toContain('programmes[0].include[0]: "h0.example.com:8443" has a port');
+    expect(wrong[99]).toContain('programmes[0].include[99]: "h99.example.com:8443" has a port');
+    expect(wrong[100]).toBe("There are 150 more problems, which are not listed.");
+    // Exactly a hundred are all listed.
+    expect(problems(base(`    include: [${Array(100).fill('"a b"').join(", ")}]`))).toHaveLength(100);
+
+    // One problem is the message; several are a list.
+    expect(new ScopeError(["only this"]).message).toBe("only this");
+    expect(new ScopeError(["first", "second"]).message).toBe("- first\n- second");
+    expect(
+      new ScopeError(
+        Array.from({ length: 120 }, (_, i) => `problem ${i}`),
+        5,
+      ).problems.slice(99),
+    ).toEqual(["problem 99", "There are 25 more problems, which are not listed."]);
+    expect(new ScopeError([`${"x".repeat(1500)}`]).problems[0]).toBe(`${"x".repeat(1000)} (cut)`);
+  });
+
+  test("a file nested thousands of levels deep is refused like any other wrong file", () => {
+    const nested = (depth: number): string => base(`    include: ${"[".repeat(depth)}${"]".repeat(depth)}`);
+    expect(problems(nested(50))).toEqual(["programmes[0].include[0]: each entry must be a string."]);
+    for (const depth of [1700, 1800, 1900, 2000, 3000, 20_000, 200_000]) {
+      const found = problems(nested(depth));
+      expect(found.length, String(depth)).toBeGreaterThan(0);
+      if (found[0] !== "programmes[0].include[0]: each entry must be a string.") {
+        expect(found, String(depth)).toEqual(["The file is nested too deeply to be read."]);
+      }
+    }
+    expect(problems(nested(200_000))).toEqual(["The file is nested too deeply to be read."]);
   });
 
   test("the file is one YAML 1.2 document", () => {
@@ -722,6 +863,16 @@ describe("points the reference does not settle, and what this reader does", () =
       "programmes[0].request.rate_limit.requests_per_second: must be a positive number.",
     ]);
     expect(problems(`%YAML 1.2\n---\n${withRequest('user_agent: "x"')}`)).toEqual([]);
+    // YAML allows one such line. Two would let the first one say anything.
+    for (const lines of ["%YAML 1.1\n%YAML 1.2", "%YAML 1.2\n%YAML 1.2", "%YAML 1.2\n# note\n%YAML   1.2"]) {
+      const found = problems(`${lines}\n---\n${withRequest("rate_limit: { concurrency: 010 }")}`);
+      expect(found, lines).toHaveLength(1);
+      expect(found[0], lines).toMatch(/%YAML/);
+    }
+    // A line that only looks like one, inside the document, is not counted.
+    expect(problems(`%YAML 1.2\n---\n${withRequest("user_agent: |\n        %YAML 1.1\n        %YAML 1.1")}`)).toEqual(
+      [],
+    );
     const newer = problems(`%YAML 1.3\n---\n${withRequest('user_agent: "x"')}`);
     expect(newer).toHaveLength(1);
     expect(newer[0]).toContain("The file has something this tool does not read: Unsupported YAML version 1.3");
@@ -813,6 +964,18 @@ describe("validation messages", () => {
       'programmes[0].request.headers: "X\\u001b[31m" is not a valid header name.',
       'programmes[0].request.headers: "Host\\u001b[31m" is not a valid header name.',
       'programmes[1].name: "a\\u001b[31m" is already the name of programmes[0].',
+    ]);
+    // Characters that do not show are written out too, every one of them, wherever they stand.
+    const hidden = problems(
+      base(
+        '    include: ["exa️mple.com:80", "a\x1bb\x1bc.example.com", "example.com "]\n    request:\n      headers: { "X A B‮": "v" }',
+      ),
+    );
+    expect(hidden).toEqual([
+      'programmes[0].include[0]: "exa\\u{fe0f}mple.com:80" has a port, or is not a valid IPv6 address. Entries are bare hosts, wildcards, IP addresses or ranges.',
+      'programmes[0].include[1]: "a\\u001bb\\u001bc.example.com" has a control character in it. Entries are bare hosts, wildcards, IP addresses or ranges.',
+      'programmes[0].include[2]: "example.com\\u{a0}" contains white space. Entries are bare hosts, wildcards, IP addresses or ranges.',
+      'programmes[0].request.headers: "X\\u{2028}A\\u{2029}B\\u{202e}" is not a valid header name.',
     ]);
     // Whatever else ends up in a problem is treated the same way.
     const error = new ScopeError(["a\x1bb", "soft\xadhyphen", "bell\x07", "delete\x7f"]);
