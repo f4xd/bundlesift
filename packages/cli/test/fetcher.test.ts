@@ -197,6 +197,23 @@ describe("rate limiting and concurrency", () => {
     expect(clock.time).toBe(3000);
   });
 
+  test("a fractional rate is honoured: half a request a second is one every two seconds", async () => {
+    const { clock, network, fetcher } = setup({
+      scope: [
+        "version: 1",
+        "programmes:",
+        "  - name: slow",
+        '    include: ["example.com"]',
+        "    request:",
+        "      rate_limit: { requests_per_second: 0.5, concurrency: 1 }",
+      ].join("\n"),
+    });
+    for (let i = 0; i < 3; i++) network.on(`https://example.com/${i}.js`, "x();");
+    await Promise.all([0, 1, 2].map((i) => fetcher.get(input(`https://example.com/${i}.js`))));
+    expect(network.requests.map((request) => request.at)).toEqual([0, 2000, 4000]);
+    expect(clock.time).toBe(4000);
+  });
+
   test("the default is two requests a second, and jitter only ever adds time", async () => {
     const { network, fetcher } = setup({ chance: 0.999 });
     for (let i = 0; i < 3; i++) network.on(`https://app.example.org/${i}.js`, "x();");
