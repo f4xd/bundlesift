@@ -595,6 +595,52 @@ describe("request settings from the scope file", () => {
     expect(fetcher.report().failed).toHaveLength(6);
   });
 
+  test("requests that were already waiting for their turn on the host are not handed over either", async () => {
+    const { clock, network, fetcher } = setup({
+      scope: scopeWith('headers: { "X-Odd": "1" }', "rate_limit: { requests_per_second: 1, concurrency: 3 }"),
+    });
+    const urls = [0, 1, 2].map((i) => `https://www.example.com/${i}.js`);
+    for (const url of urls) network.on(url, () => refusal("invalid x-odd header"));
+    // Three may be in flight, so all three are past the line and wait for their second on the host.
+    const results = await Promise.all(urls.map((url) => fetcher.get(input(url))));
+    expect(results).toEqual([null, null, null]);
+    // The first was handed to the client and turned down. The other two woke up later and were not handed over.
+    expect(network.urls).toEqual([urls[0]]);
+    expect(network.requests.map((request) => request.at)).toEqual([0]);
+    expect(clock.time).toBe(2000);
+    expect(fetcher.requestCount).toBe(0);
+    expect(fetcher.report().failed.map((failure) => failure.detail)).toEqual(
+      Array.from(
+        { length: 3 },
+        () =>
+          'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid x-odd header.',
+      ),
+    );
+  });
+
+  test("a header named __proto__ in another case is a header like any other", async () => {
+    // The request function drops the name in small letters only, so that spelling alone is not sent.
+    for (const [name, sent] of [
+      ["__PROTO__", true],
+      ["__Proto__", true],
+      ["__proto__", false],
+    ] as const) {
+      const seen: Array<string | null> = [];
+      const fetcher = new ScopedFetcher({
+        scope: parseScope(scopeWith(`headers: { "${name}": "x" }`)),
+        userAgent: "tool-default/0.0",
+        clock: new FakeClock(),
+        fetch: (_input, init) => {
+          seen.push(new Headers(init?.headers).get(name));
+          return Promise.resolve(script("a();"));
+        },
+      });
+      const result = await fetcher.get(input("https://www.example.com/a.js"));
+      expect(result !== null, name).toBe(sent);
+      expect(seen, name).toEqual(sent ? ["x"] : []);
+    }
+  });
+
   test("only a refusal over a header, from the client itself, counts as one", async () => {
     const others: Array<[label: string, error: unknown, detail: string]> = [
       ["another code", refusal("invalid x-odd header", "ECONNRESET"), "fetch failed (ECONNRESET)"],

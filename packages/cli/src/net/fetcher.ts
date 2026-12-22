@@ -478,7 +478,8 @@ function requestHeaders(
       return `The value of "${name}" has a control character in it, a line break for example.`;
     }
     if (/^[ \t]|[ \t]$/.test(value)) return `The value of "${name}" starts or ends with white space.`;
-    if (CLIENT_OWNED.has(name.toLowerCase())) {
+    // The request function drops "__proto__" in exactly this spelling, and sends "__Proto__" like any other name.
+    if (CLIENT_OWNED.has(name.toLowerCase()) || name === "__proto__") {
       return `"${name}" is a header the HTTP client sets, drops or refuses by itself.`;
     }
     try {
@@ -497,7 +498,7 @@ function requestHeaders(
  * file may name them, since the shared reference does not refuse them; a
  * request with them is not made.
  */
-const CLIENT_OWNED = new Set(["keep-alive", "upgrade", "expect", "sec-fetch-mode", "__proto__"]);
+const CLIENT_OWNED = new Set(["keep-alive", "upgrade", "expect", "sec-fetch-mode"]);
 
 /** True for any control character but the tab, which may stand inside a header value. */
 function hasControlCharacter(text: string): boolean {
