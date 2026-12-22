@@ -12,7 +12,17 @@ import {
   type Document,
 } from "yaml";
 import { visibleLine } from "../terminal.ts";
-import { cidrContains, formatIPv4, isMappedIPv6, parseCidr, parseIp, type Cidr, type IpAddress } from "./ip.ts";
+import {
+  cidrContains,
+  formatIPv4,
+  isMappedIPv6,
+  parseCidr,
+  parseIp,
+  parseIPv4,
+  parseIPv6,
+  type Cidr,
+  type IpAddress,
+} from "./ip.ts";
 
 /**
  * The scope file, version 1. The format is described in docs/scope-file.md and
@@ -137,43 +147,109 @@ class Problems {
 
 export type CanonicalHost = { kind: "name"; name: string } | { kind: "ip"; address: IpAddress };
 
+const A_HOST_NAME =
+  "A host name is at most 253 characters long, in labels of 1 to 63 letters, digits, hyphens and underscores that do not begin or end with a hyphen.";
+
 /**
- * Puts a host in the form used for matching: lower-case ASCII (IDNA), no
- * port, no trailing dot. Accepts "host" and "host:port". The URL parser of
- * the platform does the work, so the host that is checked is read exactly as
- * the host that would be requested.
+ * A host name as rule 23 has it: ASCII, at most 253 characters without its
+ * trailing dot, in labels of 1 to 63 letters, digits, hyphens and
+ * underscores that neither begin nor end with a hyphen, the last one not all
+ * digits. The answer is the name in small letters without the trailing dot,
+ * or what is wrong with it. A label that starts with "xn--" is a label like
+ * any other: it is not decoded and not checked.
  */
-export function canonicalHost(text: string): CanonicalHost | null {
-  // Nothing is trimmed here. The URL parser would drop white space and control characters at the end of
-  // its input without a word, and then a text that is not a host would be read as one.
-  if (text.length === 0 || /[\s/?#@\\%]|\p{Cc}/u.test(text)) return null;
-  let hostname: string;
-  try {
-    hostname = new URL(`http://${text}`).hostname;
-  } catch {
-    // A bare IPv6 address has colons that look like a port.
-    try {
-      hostname = new URL(`http://[${text}]`).hostname;
-    } catch {
-      return null;
-    }
+function readHostName(text: string): { name: string } | { wrong: string } {
+  // Before small letters are made: a few letters outside ASCII turn into ASCII ones when that is done.
+  if (/[^!-~]/.test(text)) return { wrong: `is not a host name. ${A_HOST_NAME}` };
+  const name = (text.endsWith(".") ? text.slice(0, -1) : text).toLowerCase();
+  const labels = name.split(".");
+  if (name.length === 0 || name.length > 253 || !labels.every((label) => HOST_LABEL.test(label))) {
+    return { wrong: `is not a host name. ${A_HOST_NAME}` };
   }
-  return canonicalHostname(hostname);
+  if (/^[0-9]+$/.test(labels.at(-1) ?? "")) {
+    return {
+      wrong:
+        "ends in a label of digits, as an IP address does, and is not one. An IPv4 address is four decimal numbers without leading zeros.",
+    };
+  }
+  return { name };
 }
 
-/** The same for a hostname that already came out of the URL parser. */
-export function canonicalHostname(hostname: string): CanonicalHost | null {
-  let name = hostname.toLowerCase();
-  if (name.startsWith("[")) {
-    const address = parseIp(name);
-    return address === null ? null : { kind: "ip", address };
+/** A port as it may follow a host: nothing, or a colon and digits, or none, that make a number up to 65535. */
+function isPort(text: string): boolean {
+  return text === "" || (/^:[0-9]*$/.test(text) && Number(text.slice(1)) <= 65535);
+}
+
+/** An IPv6 address, which stands for an IPv4 address when it is an IPv4-mapped one (rule 15). */
+function readIPv6(text: string): CanonicalHost | null {
+  if (text.includes("[") || text.includes("]")) return null;
+  const value = parseIPv6(text);
+  if (value === null) return null;
+  return {
+    kind: "ip",
+    address: isMappedIPv6(value) ? { version: 4, value: value & 0xffffffffn } : { version: 6, value },
+  };
+}
+
+/**
+ * A host name, or an IPv4 address in four decimal parts without leading
+ * zeros. Any other notation of an address is neither. A host is compared
+ * without a trailing dot (rule 1), a name and an address alike.
+ */
+function readHostOrIPv4(text: string): CanonicalHost | null {
+  const address = parseIPv4(text.endsWith(".") ? text.slice(0, -1) : text);
+  if (address !== null) return { kind: "ip", address: { version: 4, value: address } };
+  const read = readHostName(text);
+  return "name" in read ? { kind: "name", name: read.name } : null;
+}
+
+/**
+ * Reads a host as it is written (rule 24): "host", "host:port", "[v6]",
+ * "[v6]:port" or a bare IPv6 address. Small letters are made of capitals and
+ * one trailing dot is left off (rule 1); nothing else is changed. White space
+ * is not trimmed and a non-ASCII name is not converted: for such a host the
+ * answer is null, and it is in no scope. An IPv4 address in any notation but
+ * four plain decimal parts is not an address here. Most such notations end
+ * in digits and are no name either. One that ends in a hexadecimal part has
+ * the form of a name, and is in no scope because no entry of a file can name
+ * it (see readPattern).
+ */
+export function canonicalHost(text: string): CanonicalHost | null {
+  if (text.startsWith("[")) {
+    const end = text.indexOf("]");
+    return end > 0 && isPort(text.slice(end + 1)) ? readIPv6(text.slice(1, end)) : null;
   }
-  if (name.endsWith(".")) name = name.slice(0, -1);
-  if (name.length === 0 || name.length > 253) return null;
-  const address = parseIp(name);
-  if (address !== null) return { kind: "ip", address };
-  if (!name.split(".").every((label) => HOST_LABEL.test(label))) return null;
-  return { kind: "name", name };
+  const colons = text.split(":").length - 1;
+  if (colons >= 2) return readIPv6(text);
+  if (colons === 0) return readHostOrIPv4(text);
+  const colon = text.indexOf(":");
+  return isPort(text.slice(colon)) ? readHostOrIPv4(text.slice(0, colon)) : null;
+}
+
+/** The same for a host name that came out of the URL parser, which writes it without a port. */
+export function canonicalHostname(hostname: string): CanonicalHost | null {
+  if (hostname.startsWith("[")) return hostname.endsWith("]") ? readIPv6(hostname.slice(1, -1)) : null;
+  return readHostOrIPv4(hostname);
+}
+
+/**
+ * The host of an http or https address, read off the address as it is
+ * written. Null when the address is not plainly "http://" or "https://", a
+ * host with or without a port, and then a path, a query, a fragment or
+ * nothing: an address with a user name, with a backslash where a slash
+ * belongs, or with anything else that a URL parser would put right, has no
+ * host as written.
+ */
+export function hostOfAddress(address: string): CanonicalHost | null {
+  const authority = /^https?:\/\/([^/?#\\@]*)(?:[/?#]|$)/i.exec(address)?.[1];
+  return authority === undefined ? null : canonicalHost(authority);
+}
+
+export function sameHost(one: CanonicalHost, other: CanonicalHost): boolean {
+  if (one.kind === "name") return other.kind === "name" && one.name === other.name;
+  return (
+    other.kind === "ip" && one.address.version === other.address.version && one.address.value === other.address.value
+  );
 }
 
 function patternMatches(pattern: Pattern, host: CanonicalHost): boolean {
@@ -198,20 +274,19 @@ export class Scope {
     this.programmes = programmes;
   }
 
-  /** The programme that owns a host, or null when the host is out of scope. */
+  /** The programme that owns a host, or null when the host is out of scope. The host is read as it is written. */
   match(host: string): Programme | null {
-    const canonical = canonicalHost(host);
-    return canonical === null ? null : this.matchCanonical(canonical);
+    const read = canonicalHost(host);
+    return read === null ? null : this.matchHost(read);
   }
 
-  /** The programme that owns the host of an address. Only http and https addresses can be in scope. */
-  matchUrl(url: URL): Programme | null {
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    const canonical = canonicalHostname(url.hostname);
-    return canonical === null ? null : this.matchCanonical(canonical);
+  /** The programme that owns the host of an http or https address, read off the address as it is written. */
+  matchAddress(address: string): Programme | null {
+    const read = hostOfAddress(address);
+    return read === null ? null : this.matchHost(read);
   }
 
-  private matchCanonical(host: CanonicalHost): Programme | null {
+  matchHost(host: CanonicalHost): Programme | null {
     for (const programme of this.programmes) {
       if (!programme.include.some((pattern) => patternMatches(pattern, host))) continue;
       // Exclude always wins over include, within the programme.
@@ -220,46 +295,6 @@ export class Scope {
     }
     return null;
   }
-}
-
-/**
- * What an unquoted word is to YAML when it is not a string: a truth value,
- * nothing, a number or a date, in YAML 1.1 or in YAML 1.2 (rule 19). The
- * file is read with no such types at all, so that every reader of either
- * version gets the same file; a word that one of them would read as
- * something else must be in quotes.
- *
- * The patterns are those of the two specifications as their readers apply
- * them. An address such as 192.0.2.1 is a string to all of them.
- */
-const YAML_READS: ReadonlyArray<readonly [reading: string, pattern: RegExp]> = [
-  ["a truth value", /^(?:y|Y|yes|Yes|YES|n|N|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF)$/],
-  ["an empty value", /^(?:~|null|Null|NULL)$/],
-  // Whole numbers. YAML 1.2: digits, 0o17, 0x1f. YAML 1.1: digits with underscores, 017, 0b101, 0x1f, 1:30.
-  ["a number", /^[-+]?[0-9]+$/],
-  ["a number", /^0o[0-7]+$/],
-  ["a number", /^[-+]?(?:0|[1-9][0-9_]*)$/],
-  ["a number", /^[-+]?0[0-7_]+$/],
-  ["a number", /^[-+]?0b[01_]+$/],
-  ["a number", /^[-+]?0x[0-9a-fA-F_]+$/],
-  ["a number", /^[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+$/],
-  // Numbers with a fraction or an exponent, first as YAML 1.2 has them, then as YAML 1.1 does.
-  ["a number", /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/],
-  ["a number", /^[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?$/],
-  ["a number", /^\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?$/],
-  ["a number", /^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*$/],
-  ["a number", /^[-+]?\.(?:inf|Inf|INF)$/],
-  ["a number", /^\.(?:nan|NaN|NAN)$/],
-  ["a date", /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/],
-  [
-    "a date",
-    /^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?$/,
-  ],
-];
-
-function yamlReading(word: string): string | null {
-  for (const [reading, pattern] of YAML_READS) if (pattern.test(word)) return reading;
-  return null;
 }
 
 /** How a value is written, for a message about one that is not what was asked for. */
@@ -276,23 +311,52 @@ function hasNoValue(node: unknown): boolean {
   return node === null || node === undefined || (isScalar(node) && node.type === "PLAIN" && node.source === "");
 }
 
+/** A word that may stand without quotes: a letter, then letters, digits, dots, hyphens and underscores. */
+const PLAIN_WORD = /^[A-Za-z][A-Za-z0-9._-]*$/;
+/** Words of that form which YAML may read as something else, in any capitalisation. */
+const RESERVED_WORDS = new Set(["y", "n", "yes", "no", "on", "off", "true", "false", "null"]);
+
+/**
+ * Rule 19: a string is written on one line, in single or double quotes or as
+ * a plain word. Null when the scalar is written in one of these ways, or
+ * else what is wrong, to follow the place of the value in a message.
+ */
+function writingProblem(node: { type?: string; source?: string; range?: unknown }, lines: LineCounter): string | null {
+  if (node.type === "BLOCK_LITERAL" || node.type === "BLOCK_FOLDED") {
+    return 'is written as a block, after "|" or ">". Write it on one line, in quotes.';
+  }
+  const source = node.source ?? "";
+  if (node.type === "PLAIN") {
+    if (RESERVED_WORDS.has(source.toLowerCase())) {
+      return `must be in quotes: ${quoted(source)} is a word that YAML may read as something other than a string.`;
+    }
+    if (!PLAIN_WORD.test(source)) {
+      return `must be in quotes: ${quoted(source)} is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.`;
+    }
+    return null;
+  }
+  const range = Array.isArray(node.range) ? (node.range as number[]) : null;
+  const [start, end] = [range?.[0], range?.[1]];
+  if (
+    start !== undefined &&
+    end !== undefined &&
+    lines.linePos(start).line !== lines.linePos(Math.max(start, end - 1)).line
+  ) {
+    return "runs over more than one line. Write it on one line.";
+  }
+  return null;
+}
+
 /**
  * Reads a value where the format expects a string: a name, an entry, a
  * header value, the user agent. The answer is the string, or what is wrong
  * with the value, to follow its place in a message.
  */
-function readText(node: unknown): { text: string } | { wrong: string } {
+function readText(node: unknown, lines: LineCounter): { text: string } | { wrong: string } {
   if (hasNoValue(node)) return { wrong: "has no value." };
   if (!isScalar(node) || typeof node.source !== "string") return { wrong: "must be a string." };
-  if (node.type === "PLAIN") {
-    const reading = yamlReading(node.source);
-    if (reading !== null) {
-      return {
-        wrong: `must be a string, and ${quoted(node.source)} without quotes is ${reading} to YAML. Put it in quotes.`,
-      };
-    }
-  }
-  return { text: node.source };
+  const wrong = writingProblem(node, lines);
+  return wrong === null ? { text: node.source } : { wrong };
 }
 
 const ONE_LINE = "It is one line of printable ASCII characters, with tabs allowed inside.";
@@ -349,31 +413,34 @@ function nameProblem(name: string): string | null {
   return null;
 }
 
-const RATE = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
-const WHOLE = /^[1-9][0-9]*$/;
+/** Rule 20: up to four digits, and for a rate up to three more after a point. No sign, no leading zero. */
+const RATE = /^(?:0|[1-9][0-9]{0,3})(?:\.[0-9]{1,3})?$/;
+const WHOLE = /^[1-9][0-9]{0,3}$/;
+const MOST = 1000;
 
-/** Rule 20: a positive number in plain digits, without quotes. Null for anything else. */
+/** A number above zero and up to a thousand, in plain digits without quotes. Null for anything else. */
 function readNumber(node: unknown, form: RegExp): number | null {
   if (!isScalar(node) || node.type !== "PLAIN" || typeof node.source !== "string" || !form.test(node.source)) {
     return null;
   }
   const value = Number(node.source);
-  return value > 0 ? Math.min(value, Number.MAX_VALUE) : null;
+  return value > 0 && value <= MOST ? value : null;
 }
 
 const NOT_AN_ADDRESS = "Entries are bare hosts, wildcards, IP addresses or ranges.";
 
 /**
  * Reads one include or exclude entry: a bare host, a wildcard, an IP address
- * or a CIDR range, in its plain form (rules 9, 10 and 18). Nothing is
- * trimmed or repaired; an entry that is anything else is an error, and the
- * answer is then what is wrong with it.
+ * or a CIDR range, in ASCII and in its plain form (rules 9, 10, 18 and 23).
+ * Nothing is trimmed, converted or repaired; an entry that is anything else
+ * is an error, and the answer is then what is wrong with it.
  */
 function readPattern(entry: string): Pattern | string {
   const fail = (reason: string): string => `${quoted(entry)} ${reason}`;
   if (entry.length === 0) return fail("is empty.");
   if (/\s/.test(entry)) return fail(`contains white space. ${NOT_AN_ADDRESS}`);
   if (/\p{Cc}/u.test(entry)) return fail(`has a control character in it. ${NOT_AN_ADDRESS}`);
+  if (/[^!-~]/.test(entry)) return fail('is not ASCII. For a name with other letters, write its "xn--" form.');
   if (entry.includes("://")) return fail(`has a scheme. ${NOT_AN_ADDRESS}`);
   if (entry.includes("@")) return fail(`carries credentials. ${NOT_AN_ADDRESS}`);
   if (entry.includes("[") || entry.includes("]")) {
@@ -423,14 +490,25 @@ function readPattern(entry: string): Pattern | string {
   }
   if (name.includes(":")) return fail(`has a port, or is not a valid IPv6 address. ${NOT_AN_ADDRESS}`);
 
-  const canonical = canonicalHost(name);
-  if (canonical === null) return fail("is not a valid host name.");
-  if (canonical.kind === "ip") {
-    // "0x7f.1" and "3221225985" are addresses to the URL parser and to a resolver. As a name such an entry
-    // could match nothing, and an exclude written that way would exclude nothing.
+  const host = readHostName(name);
+  if ("wrong" in host) return fail(host.wrong);
+  // No rule of the reference names this one. Rule 23 takes "0x7f" and "0xc0000201" for host names, since
+  // their last label is not all digits, and to a URL parser and to a resolver they are IPv4 addresses. As a
+  // name such an entry could match nothing that is ever requested, and an exclude written that way would
+  // exclude nothing.
+  if (isAddressToUrlParser(host.name)) {
     return fail("is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.");
   }
-  return wildcard ? { kind: "wildcard", suffix: canonical.name } : { kind: "host", host: canonical.name };
+  return wildcard ? { kind: "wildcard", suffix: host.name } : { kind: "host", host: host.name };
+}
+
+/** True for a host name that the URL parser of the platform reads as an IPv4 address. Nothing is made of the address. */
+function isAddressToUrlParser(name: string): boolean {
+  try {
+    return /^[0-9]+(?:\.[0-9]+){3}$/.test(new URL(`http://${name}/`).hostname);
+  } catch {
+    return false;
+  }
 }
 
 /** Where a node stands in the file, for a message. */
@@ -479,7 +557,13 @@ function readMap(
 }
 
 /** include and exclude are lists of strings. A key with no value is an error, not an empty list (rule 11). */
-function readPatterns(entry: Entry | undefined, where: string, required: boolean, problems: Problems): Pattern[] {
+function readPatterns(
+  entry: Entry | undefined,
+  where: string,
+  required: boolean,
+  problems: Problems,
+  lines: LineCounter,
+): Pattern[] {
   if (entry === undefined) {
     if (required) problems.push(`${where}: missing. It must be a list of strings.`);
     return [];
@@ -498,7 +582,7 @@ function readPatterns(entry: Entry | undefined, where: string, required: boolean
   }
   const patterns: Pattern[] = [];
   entry.value.items.forEach((item: unknown, index) => {
-    const read = readText(item);
+    const read = readText(item, lines);
     const result = "text" in read ? readPattern(read.text) : read.wrong;
     if (typeof result === "string") problems.push(`${where}[${index}]: ${result}`);
     else patterns.push(result);
@@ -522,10 +606,10 @@ function readHeaders(entry: Entry, where: string, problems: Problems, lines: Lin
   const spellings = new Map<string, string>();
   for (const [name, { key, value }] of named) {
     const lower = name.toLowerCase();
-    const reading = isScalar(key) && key.type === "PLAIN" ? yamlReading(name) : null;
+    const writing = isScalar(key) ? writingProblem(key, lines) : null;
     const earlier = spellings.get(lower);
-    if (reading !== null) {
-      problems.push(`${where}: ${quoted(name)} without quotes is ${reading} to YAML. Put the header name in quotes.`);
+    if (writing !== null) {
+      problems.push(`${where}: the header name ${quoted(name)} ${writing}`);
     } else if (SPOOFING_HEADERS.has(lower)) {
       problems.push(`${where}: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`);
     } else if (CLIENT_HEADERS.has(lower)) {
@@ -540,7 +624,7 @@ function readHeaders(entry: Entry, where: string, problems: Problems, lines: Lin
       );
     } else {
       spellings.set(lower, name);
-      const read = readText(value);
+      const read = readText(value, lines);
       const wrong = "text" in read ? lineProblem(read.text) : read.wrong;
       if (wrong !== null) problems.push(`${where}: the value of ${quoted(name)} ${wrong}`);
       else if ("text" in read) headers[name] = read.text;
@@ -570,7 +654,7 @@ function readRequest(entry: Entry | undefined, where: string, problems: Problems
 
   const userAgent = block.get("user_agent");
   if (userAgent !== undefined) {
-    const read = readText(userAgent.value);
+    const read = readText(userAgent.value, lines);
     const wrong = "text" in read ? lineProblem(read.text) : read.wrong;
     if (wrong !== null) problems.push(`${where}.user_agent: ${wrong}`);
     else if ("text" in read) settings.userAgent = read.text;
@@ -601,7 +685,7 @@ function readRequest(entry: Entry | undefined, where: string, problems: Problems
         const value = readNumber(rate.value, RATE);
         if (value === null) {
           problems.push(
-            `${where}.rate_limit.requests_per_second: must be a positive number in plain digits without quotes, such as 2 or 0.5.`,
+            `${where}.rate_limit.requests_per_second: must be a number above 0 and up to 1000, in plain digits without quotes, with at most three digits after the point, such as 2 or 0.5.`,
           );
         } else {
           settings.requestsPerSecond = value;
@@ -612,7 +696,7 @@ function readRequest(entry: Entry | undefined, where: string, problems: Problems
         const value = readNumber(concurrency.value, WHOLE);
         if (value === null) {
           problems.push(
-            `${where}.rate_limit.concurrency: must be a positive whole number in plain digits without quotes, such as 4.`,
+            `${where}.rate_limit.concurrency: must be a whole number from 1 to 1000, in plain digits without quotes, such as 4.`,
           );
         } else {
           settings.concurrency = value;
@@ -753,9 +837,23 @@ function readScope(text: string): Scope {
   if (bytes > MAX_SCOPE_BYTES) throw new ScopeError([tooLong(bytes)]);
   // Half of a surrogate pair on its own cannot be written as UTF-8.
   if (/\p{Cs}/u.test(text)) throw new ScopeError([NOT_UTF8]);
+  // Rule 25: no control character but the tab and the two that end a line, and no line or paragraph
+  // separator, anywhere in the file. Readers of YAML differ on whether such a character ends a line.
+  const stray = /(?![\t\n\r])[\p{Cc}\p{Zl}\p{Zp}]/u.exec(text);
+  if (stray !== null) {
+    const code = (stray[0].codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0");
+    const line = text.slice(0, stray.index).split(/\r\n|\r|\n/).length;
+    throw new ScopeError([
+      `The file has the character U+${code} in it, at line ${line}. Besides tabs and line ends, a scope file holds no control character and no line or paragraph separator, in comments either.`,
+    ]);
+  }
 
+  // A carriage return ends a line in YAML, with or without a line feed after it. The YAML reader used here
+  // knows it only with one: to it, a note that ends in a lone carriage return runs on over the next line, and
+  // a key on that line is not read. So the file is handed over with a line feed in the place of each.
+  const source = text.replace(/\r(?!\n)/g, "\n");
   const lines = new LineCounter();
-  const document = parseDocument(text, {
+  const document = parseDocument(source, {
     // No types for unquoted words, no merge keys, and nothing that the reader here does better itself:
     // double keys are found in readMap, and the place of a mistake is added in describeYamlError.
     schema: "failsafe",
@@ -770,7 +868,7 @@ function readScope(text: string): Scope {
     // The YAML reader says some things once for every level it had to give up on.
     throw new ScopeError([...new Set(shown)], Math.max(0, document.errors.length - MAX_PROBLEMS));
   }
-  const directive = directiveProblem(text);
+  const directive = directiveProblem(source);
   if (directive !== null) throw new ScopeError([directive]);
   const extras = yamlExtras(document, lines);
   if (extras.any) throw extras.error();
@@ -808,7 +906,7 @@ function readScope(text: string): Scope {
       if (named === undefined) {
         problems.push(`${where}.name: missing. ${A_NAME}`);
       } else {
-        const read = readText(named.value);
+        const read = readText(named.value, lines);
         if ("wrong" in read) {
           problems.push(`${where}.name: ${read.wrong}`);
         } else {
@@ -825,8 +923,8 @@ function readScope(text: string): Scope {
           }
         }
       }
-      const include = readPatterns(entry.get("include"), `${where}.include`, true, problems);
-      const exclude = readPatterns(entry.get("exclude"), `${where}.exclude`, false, problems);
+      const include = readPatterns(entry.get("include"), `${where}.include`, true, problems, lines);
+      const exclude = readPatterns(entry.get("exclude"), `${where}.exclude`, false, problems, lines);
       const request = readRequest(entry.get("request"), `${where}.request`, problems, lines);
       programmes.push({ name, include, exclude, request });
     });

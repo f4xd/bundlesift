@@ -17,7 +17,7 @@ import {
 import type { Arguments } from "./args.ts";
 import { isUrlArgument, parseUrlList, readAll, readLocalInputs, type Problem } from "./inputs.ts";
 import { DEFAULT_USER_AGENT, EXIT, UsageError } from "./meta.ts";
-import { ScopedFetcher } from "./net/fetcher.ts";
+import { addressOf, ScopedFetcher } from "./net/fetcher.ts";
 import type { Clock } from "./net/limiter.ts";
 import { requireEmptyDirectory, writeBeautified, writeSourceTrees, writeTextFile } from "./output.ts";
 import { MAX_SCOPE_BYTES, parseScopeBytes, ScopeError, tooLong, type Scope } from "./scope/scope.ts";
@@ -110,14 +110,6 @@ function runAnalysis(inputs: readonly InputFile[], options: AnalyzeOptions): Ana
   }
 }
 
-function resolveAgainst(reference: string, base: string): string | null {
-  try {
-    return new URL(reference, base).href;
-  } catch {
-    return null;
-  }
-}
-
 /** Downloads the in-scope addresses and the source maps they refer to. */
 async function download(urls: readonly string[], fetcher: ScopedFetcher, sourceMaps: boolean): Promise<InputFile[]> {
   const results = await Promise.all(
@@ -131,7 +123,7 @@ async function download(urls: readonly string[], fetcher: ScopedFetcher, sourceM
         const comment = findSourceMapReferences(script.body).findLast((reference) => !reference.inline)?.reference;
         const reference = comment ?? (header !== null && !header.startsWith("data:") ? header : undefined);
         if (reference !== undefined) {
-          const resolved = resolveAgainst(reference, script.finalUrl);
+          const resolved = addressOf(reference, new URL(script.finalUrl));
           // A map is requested only when its own address is in scope; the fetcher checks, like for any address.
           if (resolved !== null) {
             const map = await fetcher.get({

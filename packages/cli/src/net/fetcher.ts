@@ -6,7 +6,7 @@ import type {
   RequestVia,
   UntouchedUrl,
 } from "@repo/core";
-import { canonicalHostname, type Programme, type Scope } from "../scope/scope.ts";
+import { canonicalHostname, hostOfAddress, sameHost, type Programme, type Scope } from "../scope/scope.ts";
 import { blockReason, looksLikeHtml, retryAfterMs } from "./block.ts";
 import { HostLimiter, Semaphore, systemClock, type Clock } from "./limiter.ts";
 
@@ -128,13 +128,21 @@ export class ScopedFetcher {
         this.fail(current, via, {
           reason: "invalid-url",
           status: null,
-          detail: "Not an http or https address, or it carries credentials.",
+          detail: "Not an http or https address that can be requested, or it carries credentials.",
         });
         return null;
       }
-      const programme = this.scope.matchUrl(url);
+      // Scope is decided on the host as the address writes it. The request would go to the host as the URL
+      // parser reads it, and the two must be the same host: "0xc0.0.2.1" is 192.0.2.1 to the parser and no
+      // address at all to the scope file, so nothing is sent there, whatever the scope says about 192.0.2.1.
+      const written = hostOfAddress(current);
+      const requested = canonicalHostname(url.hostname);
+      const plain = written !== null && requested !== null && sameHost(written, requested);
+      const programme = plain ? this.scope.matchHost(written) : null;
       if (programme === null) {
-        this.touchNot(url, via, from);
+        // What is not written plainly is recorded as it is written, not as the parser would have read it.
+        if (plain) this.touchNot(url.href, url.hostname, via, from);
+        else this.touchNot(current, hostText(current) ?? url.hostname, via, from);
         return null;
       }
       const host = hostOf(url);
@@ -167,10 +175,8 @@ export class ScopedFetcher {
             });
             return null;
           }
-          let next: string;
-          try {
-            next = new URL(location, url).href;
-          } catch {
+          const next = addressOf(location, url);
+          if (next === null) {
             this.fail(url.href, via, {
               reason: "invalid-url",
               status,
@@ -179,7 +185,7 @@ export class ScopedFetcher {
             return null;
           }
           // The next hop is checked against scope at the top of the loop, before anything is sent to it.
-          redirects.push(next);
+          redirects.push(parseHttpUrl(next)?.href ?? next);
           from = url.href;
           via = "redirect";
           current = next;
@@ -442,12 +448,12 @@ export class ScopedFetcher {
     }
   }
 
-  private touchNot(url: URL, via: RequestVia, from: string | null): void {
-    const key = `${via} ${url.href} ${from ?? ""}`;
+  private touchNot(url: string, host: string, via: RequestVia, from: string | null): void {
+    const key = `${via} ${url} ${from ?? ""}`;
     if (this.seen.has(key)) return;
     this.seen.add(key);
-    this.untouched.push({ url: url.href, host: url.hostname, via, from });
-    this.log(`Out of scope, not requested: ${url.href}`);
+    this.untouched.push({ url, host, via, from });
+    this.log(`Out of scope, not requested: ${url}`);
   }
 
   private fail(url: string, via: RequestVia, failure: Failure): void {
@@ -539,6 +545,47 @@ export function hostOf(url: URL): string {
   const { version, value } = canonical.address;
   if (version === 6) return url.hostname;
   return [24n, 16n, 8n, 0n].map((shift) => Number((value >> shift) & 0xffn)).join(".");
+}
+
+/**
+ * The address that a reference found at another address points to, as text
+ * whose host can be checked the way it is written. A reference that names a
+ * host of its own, as a whole address or as "//host/path", is handed on as it
+ * stands, with nothing taken off it and nothing put right. A path, a query or
+ * a fragment has no host of its own and gets the one of the address it was
+ * found at. Null when the reference is no address.
+ */
+export function addressOf(reference: string, base: URL): string | null {
+  let resolved: URL;
+  try {
+    resolved = new URL(reference, base);
+  } catch {
+    return null;
+  }
+  // Which of the two it is, is decided the way the URL parser decides it: without the characters that it drops.
+  const text = withoutWhatAParserDrops(reference);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return reference;
+  // Two slashes at the start name a host. To the URL parser a backslash is a slash there, so it names one too.
+  if (/^[/\\]{2}/.test(text)) return base.protocol + reference;
+  return resolved.href;
+}
+
+/** A reference without the characters a URL parser drops from it: spaces and controls at the ends, and tabs and line breaks anywhere. */
+function withoutWhatAParserDrops(reference: string): string {
+  let start = 0;
+  let end = reference.length;
+  while (start < end && reference.charCodeAt(start) <= 0x20) start++;
+  while (end > start && reference.charCodeAt(end - 1) <= 0x20) end--;
+  return reference.slice(start, end).replace(/[\t\n\r]/g, "");
+}
+
+/** The host of an address as it is written there, for a record of an address that was not requested. */
+function hostText(address: string): string | null {
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#\\]*)/i.exec(address)?.[1];
+  if (authority === undefined) return null;
+  const host = authority.slice(authority.lastIndexOf("@") + 1);
+  if (host.startsWith("[")) return host.includes("]") ? host.slice(0, host.indexOf("]") + 1) : host;
+  return host.replace(/:[0-9]*$/, "");
 }
 
 /** An http or https address without credentials, or null. */

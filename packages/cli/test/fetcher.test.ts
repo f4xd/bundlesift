@@ -1,5 +1,12 @@
 import { describe, expect, test } from "vitest";
-import { clientRefusal, hostOf, ScopedFetcher, parseHttpUrl, type ResourceRequest } from "../src/net/fetcher.ts";
+import {
+  addressOf,
+  clientRefusal,
+  hostOf,
+  ScopedFetcher,
+  parseHttpUrl,
+  type ResourceRequest,
+} from "../src/net/fetcher.ts";
 import { parseScope, Scope, type RequestSettings } from "../src/scope/scope.ts";
 import { LONGEST_TIMER_MS, sleepInSteps } from "../src/net/limiter.ts";
 import { FakeClock, FakeNetwork, redirect, SCOPE, script, status } from "./support.ts";
@@ -118,15 +125,181 @@ describe("scope enforcement", () => {
     expect(parseHttpUrl("https://www.example.com/a.js#frag")?.href).toBe("https://www.example.com/a.js");
   });
 
-  test("a userinfo trick or an unusual IP notation does not change which host is checked", async () => {
+  test("a user name in front of the host does not change which host is checked", async () => {
     const { network, fetcher } = setup();
-    network.on("https://192.0.2.1/a.js", "ok();");
-    // 3221225985 is 192.0.2.1 as one number. It is in scope, and it is requested in its usual form.
-    expect((await fetcher.get(input("https://3221225985/a.js")))?.finalUrl).toBe("https://192.0.2.1/a.js");
     // Here the host is evil.test and "www.example.com" is only a user name.
     expect(await fetcher.get(input("https://www.example.com@evil.test/a.js"))).toBeNull();
     expect(await fetcher.get(input("https://www.example.com%2f@evil.test/a.js"))).toBeNull();
-    expect(network.hosts).toEqual(["192.0.2.1"]);
+    expect(network.requests).toEqual([]);
+    expect(fetcher.report().failed.map((failure) => failure.reason)).toEqual(["invalid-url", "invalid-url"]);
+  });
+});
+
+describe("a host is checked as the address writes it (rule 24)", () => {
+  /** The reference scope and one more programme, for names that a URL parser reads as something else. */
+  const ODD = `${SCOPE}
+  - name: odd
+    include: ["0.0.0.127", "xn--bcher-kva.example", "*.example.net"]
+`;
+
+  test("an IPv4 address in an unusual notation is not translated: the address is seen, not touched", async () => {
+    const { network, fetcher } = setup();
+    network.on("https://192.0.2.1/a.js", "ok();");
+    // Each of these is 192.0.2.1 to a URL parser, and 192.0.2.1 is in scope.
+    const odd = [
+      ["https://3221225985/a.js", "3221225985"],
+      ["https://0xc0.0.2.1/a.js", "0xc0.0.2.1"],
+      ["https://0xC0000201/a.js", "0xC0000201"],
+      ["https://192.0.2.01/a.js", "192.0.2.01"],
+      ["https://192.0.513/a.js", "192.0.513"],
+      ["https://192.513/a.js", "192.513"],
+      ["https://0300.0.2.1/a.js", "0300.0.2.1"],
+      ["https://192.0.2.01./a.js", "192.0.2.01."],
+      ["http://3221225985:8080/a.js", "3221225985"],
+    ] as const;
+    for (const [url] of odd) expect(await fetcher.get(input(url)), url).toBeNull();
+    expect(network.requests).toEqual([]);
+    expect(fetcher.requestCount).toBe(0);
+    const report = fetcher.report();
+    expect(report.failed).toEqual([]);
+    // Listed as it was written, not as the address it would have been read as.
+    expect(report.seenNotTouched).toEqual(
+      odd.map(([url, host]) => ({ url, host, via: "input", from: null })).sort((a, b) => (a.url < b.url ? -1 : 1)),
+    );
+    // Written as four decimal parts, the same address is requested, with or without a trailing dot (rule 1).
+    expect((await fetcher.get(input("https://192.0.2.1/a.js")))?.body).toBe("ok();");
+    expect((await fetcher.get(input("https://192.0.2.1./a.js")))?.finalUrl).toBe("https://192.0.2.1/a.js");
+    expect(network.urls).toEqual(["https://192.0.2.1/a.js", "https://192.0.2.1/a.js"]);
+  });
+
+  test("a name that a URL parser reads as an address is not requested, whatever the scope holds", async () => {
+    // "0x7f" has the form of a host name and is 0.0.0.127 to a URL parser. A scope file cannot name it; a scope
+    // put together by hand can, and here both the name and the address are in it.
+    const built = new Scope([
+      {
+        name: "odd",
+        include: [
+          { kind: "host", host: "0x7f" },
+          { kind: "ip", address: { version: 4, value: 127n } },
+        ],
+        exclude: [],
+        request: { userAgent: null, headers: {}, requestsPerSecond: 2, concurrency: 4 },
+      },
+    ]);
+    const { network, fetcher } = setup({ built });
+    network.on("https://0.0.0.127/a.js", "ok();");
+    expect(built.match("0x7f")?.name).toBe("odd");
+    expect(built.match("0.0.0.127")?.name).toBe("odd");
+    expect(await fetcher.get(input("https://0x7f/a.js"))).toBeNull();
+    expect(network.requests).toEqual([]);
+    expect(fetcher.report().seenNotTouched).toEqual([
+      { url: "https://0x7f/a.js", host: "0x7f", via: "input", from: null },
+    ]);
+    expect((await fetcher.get(input("https://0.0.0.127/a.js")))?.body).toBe("ok();");
+  });
+
+  test("a host that is not plain ASCII, or is not written plainly, is not requested", async () => {
+    const { network, fetcher } = setup({ scope: ODD });
+    network.on("https://xn--bcher-kva.example/a.js", "ok();").on("https://www.example.com/a.js", "ok();");
+    const notPlain = [
+      // A URL parser turns each of these into a name that is in scope.
+      "https://b\u{fc}cher.example/a.js",
+      "https://B\u{dc}CHER.example/a.js",
+      "https://www.example\u{3002}com/a.js",
+      "https://\u{ff57}\u{ff57}\u{ff57}.example.com/a.js",
+      "https://www%2eexample.com/a.js",
+      "https://www.exa%6dple.com/a.js",
+      "https://www.exa\tmple.com/a.js",
+      "https://www.example.com\n/a.js",
+      " https://www.example.com/a.js",
+      "https:\\\\www.example.com/a.js",
+      "https:/www.example.com/a.js",
+      "https:www.example.com/a.js",
+      "https://www.example.com\\a.js",
+      "https://www.example.com\\@evil.test/a.js",
+    ];
+    for (const url of notPlain) expect(await fetcher.get(input(url)), JSON.stringify(url)).toBeNull();
+    expect(network.requests).toEqual([]);
+    const report = fetcher.report();
+    expect(report.failed).toEqual([]);
+    expect(report.seenNotTouched.map((entry) => entry.url).sort()).toEqual([...notPlain].sort());
+    // In its "xn--" form the name is an entry, and an address that writes it so is requested.
+    expect((await fetcher.get(input("https://XN--Bcher-kva.example/a.js")))?.finalUrl).toBe(
+      "https://xn--bcher-kva.example/a.js",
+    );
+    // Capitals, a port and a trailing dot are still the same host.
+    expect((await fetcher.get(input("HTTPS://WWW.EXAMPLE.COM:443/a.js")))?.finalUrl).toBe(
+      "https://www.example.com/a.js",
+    );
+    expect(network.urls).toEqual(["https://xn--bcher-kva.example/a.js", "https://www.example.com/a.js"]);
+  });
+
+  test("a redirect to such a host is not followed, and is listed as it was written", async () => {
+    const { network, fetcher } = setup();
+    network
+      .on("https://www.example.com/a", redirect("https://3221225985/x.js"))
+      .on("https://www.example.com/b", redirect("//0xc0.0.2.1/x.js"))
+      .on("https://www.example.com/c", redirect("https://192.0.2.01/x.js"))
+      .on("https://www.example.com/d", redirect("https://www.exa\tmple.com/x.js"))
+      .on("https://www.example.com/e", redirect("\\\\192.0.2.1/x.js"))
+      .on("https://www.example.com/f", redirect("https://WWW.Example.COM./x.js"))
+      .on("https://www.example.com./x.js", "x();")
+      .on("https://192.0.2.1/x.js", "never();");
+    for (const path of ["a", "b", "c", "d", "e"]) {
+      expect(await fetcher.get(input(`https://www.example.com/${path}`)), path).toBeNull();
+    }
+    expect(network.hosts).toEqual(["www.example.com"]);
+    expect(fetcher.report().failed).toEqual([]);
+    expect(fetcher.report().seenNotTouched).toEqual([
+      { url: "https://0xc0.0.2.1/x.js", host: "0xc0.0.2.1", via: "redirect", from: "https://www.example.com/b" },
+      { url: "https://192.0.2.01/x.js", host: "192.0.2.01", via: "redirect", from: "https://www.example.com/c" },
+      { url: "https://3221225985/x.js", host: "3221225985", via: "redirect", from: "https://www.example.com/a" },
+      {
+        url: "https://www.exa\tmple.com/x.js",
+        host: "www.exa\tmple.com",
+        via: "redirect",
+        from: "https://www.example.com/d",
+      },
+      { url: "https:\\\\192.0.2.1/x.js", host: "192.0.2.1", via: "redirect", from: "https://www.example.com/e" },
+    ]);
+    // A redirect to a host in scope, written with capitals and a trailing dot, is followed.
+    expect((await fetcher.get(input("https://www.example.com/f")))?.body).toBe("x();");
+    expect(network.urls.at(-1)).toBe("https://www.example.com./x.js");
+  });
+
+  test("a reference keeps its own host as it is written, and gets the host it was found at when it has none", () => {
+    const base = new URL("https://www.example.com/dir/app.js");
+    const sameHost: Array<[string, string]> = [
+      ["app.js.map", "https://www.example.com/dir/app.js.map"],
+      ["/maps/app.js.map?v=1", "https://www.example.com/maps/app.js.map?v=1"],
+      ["../x.map", "https://www.example.com/x.map"],
+      ["?v=2", "https://www.example.com/dir/app.js?v=2"],
+      ["./a b.map", "https://www.example.com/dir/a%20b.map"],
+      ["3221225985/x.map", "https://www.example.com/dir/3221225985/x.map"],
+    ];
+    for (const [reference, address] of sameHost) expect(addressOf(reference, base), reference).toBe(address);
+    // With a host of its own, the reference is handed on untouched: nothing is trimmed, translated or put right.
+    const asWritten: Array<[string, string]> = [
+      ["https://cdn.example.net/app.js.map", "https://cdn.example.net/app.js.map"],
+      ["HTTPS://WWW.EXAMPLE.COM/x", "HTTPS://WWW.EXAMPLE.COM/x"],
+      ["https://3221225985/app.js.map", "https://3221225985/app.js.map"],
+      ["http://0x7f.1/x", "http://0x7f.1/x"],
+      ["//0xc0.0.2.1/x", "https://0xc0.0.2.1/x"],
+      ["//cdn.example.net/x", "https://cdn.example.net/x"],
+      ["\\\\evil.test/x", "https:\\\\evil.test/x"],
+      ["/\\evil.test/x", "https:/\\evil.test/x"],
+      [" https://www.example.com/x", " https://www.example.com/x"],
+      ["ht\ttps://www.example.com/x", "ht\ttps://www.example.com/x"],
+      ["\t//evil.test/x", "https:\t//evil.test/x"],
+      ["https:evil.test/x", "https:evil.test/x"],
+      ["data:application/json,{}", "data:application/json,{}"],
+    ];
+    for (const [reference, address] of asWritten) expect(addressOf(reference, base), reference).toBe(address);
+    expect(addressOf("//cdn.example.net/x", new URL("http://www.example.com/"))).toBe("http://cdn.example.net/x");
+    // What no URL parser makes an address of is none.
+    for (const reference of ["https://exa mple.com/", "http://[::1", "https://example.com:99999/"]) {
+      expect(addressOf(reference, base), reference).toBeNull();
+    }
   });
 });
 
@@ -223,19 +396,35 @@ describe("rate limiting and concurrency", () => {
   });
 
   test("a very low rate is waited for in full, in steps that a timer can take", async () => {
-    const { network, fetcher } = setup({
+    // The lowest rate a scope file can give: one request in a thousand seconds.
+    const lowest = setup({
       scope: [
         "version: 1",
         "programmes:",
-        "  - name: glacial",
+        "  - name: slow",
         '    include: ["example.com"]',
         "    request:",
-        "      rate_limit: { requests_per_second: 0.0000001 }",
+        "      rate_limit: { requests_per_second: 0.001 }",
       ].join("\n"),
+    });
+    lowest.network.on("https://example.com/0.js", "x();").on("https://example.com/1.js", "x();");
+    await Promise.all([0, 1].map((i) => lowest.fetcher.get(input(`https://example.com/${i}.js`))));
+    expect(lowest.network.requests.map((request) => request.at)).toEqual([0, 1_000_000]);
+
+    // A scope put together by hand may ask for less. One request in ten million seconds: the second one
+    // waits that long, not one millisecond.
+    const { network, fetcher } = setup({
+      built: new Scope([
+        {
+          name: "glacial",
+          include: [{ kind: "host", host: "example.com" }],
+          exclude: [],
+          request: { userAgent: null, headers: {}, requestsPerSecond: 0.0000001, concurrency: 4 },
+        },
+      ]),
     });
     network.on("https://example.com/0.js", "x();").on("https://example.com/1.js", "x();");
     await Promise.all([0, 1].map((i) => fetcher.get(input(`https://example.com/${i}.js`))));
-    // One request in ten million seconds: the second one waits that long, not one millisecond.
     expect(network.requests.map((request) => request.at)).toEqual([0, 10_000_000_000]);
 
     // The clock of the system waits in steps, because one timer cannot wait longer than about 24 days.
@@ -308,7 +497,6 @@ describe("one host, however an address spells it", () => {
     expect(hostOf(new URL("https://www.example.com/a.js"))).toBe("www.example.com");
     expect(hostOf(new URL("http://[::ffff:192.0.2.1]:8080/"))).toBe("192.0.2.1");
     expect(hostOf(new URL("http://[::ffff:c000:201]/"))).toBe("192.0.2.1");
-    expect(hostOf(new URL("http://3221225985/"))).toBe("192.0.2.1");
     expect(hostOf(new URL("http://192.0.2.1/"))).toBe("192.0.2.1");
     expect(hostOf(new URL("http://[2001:DB8:0:0::1]/"))).toBe("[2001:db8::1]");
   });
@@ -331,8 +519,13 @@ describe("one host, however an address spells it", () => {
       ]),
     ).toEqual([0, 1000, 2000, 3000]);
     expect(
-      await spaced(["https://192.0.2.1/0.js", "https://[::ffff:192.0.2.1]/1.js", "https://3221225985/2.js"]),
-    ).toEqual([0, 1000, 2000]);
+      await spaced([
+        "https://192.0.2.1/0.js",
+        "https://[::ffff:192.0.2.1]/1.js",
+        "https://[::FFFF:C000:201]/2.js",
+        "https://[0:0:0:0:0:ffff:192.0.2.1]:443/3.js",
+      ]),
+    ).toEqual([0, 1000, 2000, 3000]);
     // Two hosts are still two hosts.
     expect(await spaced(["https://www.example.com/0.js", "https://api.example.com/1.js"])).toEqual([0, 0]);
   });

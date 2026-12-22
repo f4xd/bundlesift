@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import { parseCidr, parseIp } from "../src/scope/ip.ts";
-import { canonicalHost, MAX_SCOPE_BYTES, parseScope, parseScopeBytes, ScopeError } from "../src/scope/scope.ts";
+import {
+  canonicalHost,
+  canonicalHostname,
+  hostOfAddress,
+  MAX_SCOPE_BYTES,
+  parseScope,
+  parseScopeBytes,
+  ScopeError,
+} from "../src/scope/scope.ts";
 
 interface ConformanceCases {
   scope: string;
@@ -27,6 +35,17 @@ function problems(text: string): string[] {
   return [];
 }
 
+/**
+ * A text in double quotes for a YAML file. A file may hold no control
+ * character and no line separator (rule 25), so those are written as the
+ * escapes that YAML has for them, and arrive in the value all the same.
+ */
+const yq = (text: string): string =>
+  JSON.stringify(text).replace(/[\x7f-\x9f\u{2028}\u{2029}]/gu, (character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code <= 0xff ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
+
 /** A one-programme file around the given lines. */
 const base = (extra: string): string => `version: 1\nprogrammes:\n  - name: a\n${extra}`;
 
@@ -40,7 +59,7 @@ const named = (name: string): string => `version: 1\nprogrammes:\n  - name: ${na
 const entryYaml = (yaml: string): string[] => problems(base(`    include: [${yaml}]`));
 
 /** The same for an entry given as text, which is put in quotes. */
-const entry = (text: string): string[] => entryYaml(JSON.stringify(text));
+const entry = (text: string): string[] => entryYaml(yq(text));
 
 describe("shared conformance cases", () => {
   const scope = parseScope(cases.scope);
@@ -81,8 +100,8 @@ describe("shared conformance cases", () => {
   });
 
   test.each(cases.redirects)("redirect $from to $to", ({ from, to, follow }) => {
-    expect(scope.matchUrl(new URL(from))).not.toBeNull();
-    expect(scope.matchUrl(new URL(to)) !== null).toBe(follow);
+    expect(scope.matchAddress(from)).not.toBeNull();
+    expect(scope.matchAddress(to) !== null).toBe(follow);
   });
 
   test("every case in the file was run, from all four lists", () => {
@@ -94,17 +113,21 @@ describe("shared conformance cases", () => {
       "scope",
       "valid_files",
     ]);
-    expect(cases.match).toHaveLength(31);
-    expect(cases.invalid_files).toHaveLength(77);
-    expect(cases.valid_files).toHaveLength(8);
+    expect(cases.match).toHaveLength(41);
+    expect(cases.invalid_files).toHaveLength(109);
+    expect(cases.valid_files).toHaveLength(17);
     expect(cases.redirects).toHaveLength(3);
   });
 
   test("each invalid file is refused for the reason its case names", () => {
     // A file refused for some other reason would pass the list above without proving the rule.
     const owned = "is refused because the HTTP client owns it";
-    const rate = "requests_per_second: must be a positive number";
-    const whole = "concurrency: must be a positive whole number";
+    const rate = "requests_per_second: must be a number above 0 and up to 1000";
+    const whole = "concurrency: must be a whole number from 1 to 1000";
+    const quotes = "name: must be in quotes: ";
+    const word = "is not a plain word";
+    const reserved = "is a word that YAML may read as something other than a string";
+    const block = 'name: is written as a block, after "|" or ">"';
     const expected: Record<string, string> = {
       "missing version": "version: missing",
       "unsupported version": "version: 2 is not supported",
@@ -130,7 +153,7 @@ describe("shared conformance cases", () => {
       "include is not a list": "programmes[0].include: must be a list of strings",
       "duplicate key": 'A key appears more than once in the same mapping: "include"',
       "duplicate programme name": 'programmes[1].name: "a" is already the name of programmes[0]',
-      "header value that is not a string": 'the value of "X-Research" must be a string',
+      "header value that is not a string": `the value of "X-Research" must be in quotes: "7" ${word}`,
       "header name that is not a token": '"X Research" is not a valid header name',
       "Host header": `"Host" ${owned}`,
       "Content-Length header": `"content-length" ${owned}`,
@@ -157,13 +180,11 @@ describe("shared conformance cases", () => {
       "address in square brackets": '"[2001:db8::1]" is written with brackets',
       "netmask after the slash": "has a netmask after the slash",
       "wildcard in front of an IP address": "puts a wildcard in front of an IP address",
-      "unquoted name that YAML 1.1 reads as a boolean":
-        'name: must be a string, and "yes" without quotes is a truth value',
-      "unquoted entry that YAML 1.1 reads as a boolean":
-        'include[0]: must be a string, and "no" without quotes is a truth',
-      "unquoted entry that YAML reads as a number": '"123" without quotes is a number to YAML',
-      "unquoted name that YAML reads as null": '"null" without quotes is an empty value to YAML',
-      "unquoted header value that YAML reads as a date": '"2026-01-01" without quotes is a date to YAML',
+      "unquoted name that YAML 1.1 reads as a boolean": `${quotes}"yes" ${reserved}`,
+      "unquoted entry that YAML 1.1 reads as a boolean": `include[0]: must be in quotes: "no" ${reserved}`,
+      "unquoted entry that YAML reads as a number": `include[0]: must be in quotes: "123" ${word}`,
+      "unquoted name that YAML reads as null": `${quotes}"null" ${reserved}`,
+      "unquoted header value that YAML reads as a date": `the value of "X-Research" must be in quotes: "2026-01-01" ${word}`,
       "concurrency with a leading zero": whole,
       "rate with an exponent": rate,
       "rate in sexagesimal notation": rate,
@@ -185,6 +206,38 @@ describe("shared conformance cases", () => {
       "name that is only whitespace": "programmes[0].name: is empty",
       "names equal after trimming": 'programmes[1].name: "a" is already the name of programmes[0]',
       "name with a control character": "programmes[0].name: has a character in it that does not print",
+      "unquoted name of two words": `${quotes}"a b" ${word}`,
+      "unquoted name with punctuation": `${quotes}"a#b" ${word}`,
+      "unquoted name with a comma": `${quotes}"a,b" ${word}`,
+      "unquoted name that is a dot": `${quotes}"." ${word}`,
+      "unquoted name with a non-ASCII letter": `${quotes}"é" ${word}`,
+      "unquoted name that is an equals sign": `${quotes}"=" ${word}`,
+      "unquoted name that is a merge sign": `${quotes}"<<" ${word}`,
+      "unquoted name that starts with a digit": `${quotes}"0:30" ${word}`,
+      "unquoted name that looks like a loose date": `${quotes}"2026-1-1" ${word}`,
+      "unquoted name that looks like a signed octal number": `${quotes}"+0o7" ${word}`,
+      "unquoted name with digits and an underscore": `${quotes}"09_" ${word}`,
+      "reserved word in another capitalisation": `${quotes}"yES" ${reserved}`,
+      "reserved word ON": `${quotes}"ON" ${reserved}`,
+      "reserved word y": `${quotes}"y" ${reserved}`,
+      "reserved word N": `${quotes}"N" ${reserved}`,
+      "name as a literal block scalar": block,
+      "name as a folded block scalar": block,
+      "unquoted IPv4 entry": `include[0]: must be in quotes: "192.0.2.1" ${word}`,
+      "non-ASCII entry": 'include[0]: "bücher.example" is not ASCII',
+      "entry with a full-width digit": "is not ASCII",
+      "rate with hundreds of digits": rate,
+      "rate above 1000": rate,
+      "rate just above 1000": rate,
+      "rate with four decimals": rate,
+      "rate of zero with decimals": rate,
+      "concurrency with hundreds of digits": whole,
+      "concurrency above 1000": whole,
+      "concurrency of twenty digits": whole,
+      "raw next-line character in a comment": "The file has the character U+0085 in it, at line 1.",
+      "raw line separator in a comment": "The file has the character U+2028 in it, at line 1.",
+      "raw control character in a comment": "The file has the character U+0001 in it, at line 1.",
+      "raw next-line character after an entry": "The file has the character U+0085 in it, at line 5.",
     };
     // These two files use more than one thing that YAML has and the format does not; each use is named.
     const several: Record<string, number> = { "anchor and alias": 2, "merge key": 3 };
@@ -203,24 +256,50 @@ describe("shared conformance cases", () => {
   });
 });
 
-describe("matching rules beyond the shared cases", () => {
+describe("matching, rules 1 to 4, 15 and 24", () => {
   const scope = parseScope(
     [
       "version: 1",
       "programmes:",
       "  - name: main",
-      '    include: ["example.com", "*.example.com", "192.0.2.0/28", "2001:db8::/48", "bücher.example"]',
+      '    include: ["example.com", "*.example.com", "192.0.2.0/28", "2001:db8::/48", "xn--bcher-kva.example"]',
       '    exclude: ["192.0.2.5", "*.dev.example.com", "2001:db8:0:0:1::/80"]',
       "  - name: second",
       '    include: ["status.example.com", "192.0.2.5"]',
     ].join("\n"),
   );
 
-  test("hosts are compared in their ASCII form, without port or trailing dot", () => {
-    expect(scope.match("BÜCHER.example")?.name).toBe("main");
-    expect(scope.match("xn--bcher-kva.example:8443")?.name).toBe("main");
-    expect(scope.match("Www.Example.COM.")?.name).toBe("main");
+  test("rule 1: hosts are compared without regard to case, without port and without a trailing dot", () => {
+    for (const host of [
+      "example.com",
+      "EXAMPLE.com",
+      "Www.Example.COM.",
+      "example.com:8443",
+      "example.com.:8443",
+      "example.com:",
+      "example.com:000443",
+      "a.b.c.example.com",
+      "xn--bcher-kva.example",
+      "XN--BCHER-KVA.example:8443",
+    ]) {
+      expect(scope.match(host)?.name, host).toBe("main");
+    }
     expect(scope.match("example.com..")).toBeNull();
+    expect(scope.match(".example.com")).toBeNull();
+    // An address has no port or trailing dot either when it is compared.
+    for (const host of ["192.0.2.1", "192.0.2.1.", "192.0.2.1:8080", "192.0.2.1.:8080"]) {
+      expect(scope.match(host)?.name, host).toBe("main");
+    }
+    // What follows the colon is a port only when it is a number up to 65535.
+    for (const host of [
+      "example.com:65536",
+      "example.com:99999",
+      "example.com:80a",
+      "example.com:-1",
+      "example.com:+80",
+    ]) {
+      expect(scope.match(host), host).toBeNull();
+    }
   });
 
   test("a name that only contains an in-scope name is out of scope", () => {
@@ -231,38 +310,47 @@ describe("matching rules beyond the shared cases", () => {
       "evil.test/example.com",
       "evil.test#.example.com",
       "evil.test?.example.com",
-      "evil.test\\\\.example.com",
+      "evil.test\\.example.com",
       "exa mple.com",
     ]) {
       expect(scope.match(host), host).toBeNull();
     }
   });
 
-  test("exclude wins inside a programme, and a later programme can still own the host", () => {
+  test("rule 3: exclude wins inside a programme, and a later programme can still own the host", () => {
     expect(scope.match("api.dev.example.com")).toBeNull();
     expect(scope.match("dev.example.com")?.name).toBe("main");
     expect(scope.match("192.0.2.5")?.name).toBe("second");
     expect(scope.match("192.0.2.6")?.name).toBe("main");
   });
 
-  test("addresses match exactly or by range, in every notation the URL parser accepts", () => {
+  test("rules 4 and 15: an address matches exactly or by range, and an IPv4-mapped one as its IPv4 address", () => {
     expect(scope.match("192.0.2.1:8080")?.name).toBe("main");
     expect(scope.match("192.0.2.16")).toBeNull();
-    // 3221225985 is 192.0.2.1 written as one number; the URL parser reads it as that address.
-    expect(scope.match("3221225985")?.name).toBe("main");
-    expect(scope.match("0xc0.0.2.1")?.name).toBe("main");
-    expect(scope.match("[2001:db8::1]")?.name).toBe("main");
-    expect(scope.match("2001:db8::1")?.name).toBe("main");
+    // An IPv6 address is the same address however its groups are written.
+    for (const host of ["[2001:db8::1]", "2001:db8::1", "2001:DB8:0:0:0:0:0:1", "[2001:0db8::0001]:443"]) {
+      expect(scope.match(host)?.name, host).toBe("main");
+    }
     expect(scope.match("[2001:db8:0:0:1::9]:443")).toBeNull();
     expect(scope.match("[2001:db9::1]")).toBeNull();
-    // An IPv4-mapped IPv6 address is the IPv4 address it stands for, for include and exclude alike.
     expect(scope.match("[::ffff:192.0.2.1]")?.name).toBe("main");
+    expect(scope.match("::ffff:192.0.2.1")?.name).toBe("main");
+    expect(scope.match("[::ffff:c000:201]:8443")?.name).toBe("main");
     expect(scope.match("[::ffff:192.0.2.5]")?.name).toBe("second");
     expect(scope.match("[::ffff:192.0.2.99]")).toBeNull();
+    // The mapped form of an address is that address and no IPv6 address: an IPv6 range does not hold it.
+    const wide = parseScope(base('    include: ["::/0"]'));
+    expect(wide.match("2001:db8::1")?.name).toBe("a");
+    expect(wide.match("192.0.2.1")).toBeNull();
+    expect(wide.match("::ffff:192.0.2.1")).toBeNull();
+    // A name never matches an address entry, and names are never resolved.
+    expect(scope.match("localhost")).toBeNull();
+    expect(scope.match("192.0.2.1.example.org")).toBeNull();
   });
 
-  test("a text with white space or a control character in or around it is not a host", () => {
+  test("rule 24: a host is matched as it is written, so nothing is trimmed", () => {
     for (const host of [
+      "",
       " example.com",
       "example.com ",
       "example.com\n",
@@ -271,31 +359,132 @@ describe("matching rules beyond the shared cases", () => {
       "example.com\x1f",
       "example.com\x7f",
       "\x01example.com",
-      "192.0.2.1\0",
+      "exa mple.com",
       "192.0.2.1 ",
+      " 192.0.2.1",
+      "192.0.2.1\0",
       "[2001:db8::1]\0",
+      "[2001:db8::1] ",
     ]) {
       expect(scope.match(host), JSON.stringify(host)).toBeNull();
     }
-    expect(scope.match("example.com")?.name).toBe("main");
   });
 
-  test("a name never matches an address entry and names are never resolved", () => {
-    expect(scope.match("localhost")).toBeNull();
-    expect(scope.match("192.0.2.1.example.org")).toBeNull();
+  test("rule 24: an IPv4 address counts only as four decimal parts without leading zeros", () => {
+    // Every one of these is 192.0.2.1, which is in scope, to software that translates such notations.
+    for (const host of [
+      "3221225985",
+      "0xc0.0.2.1",
+      "0xC0000201",
+      "192.0.2.01",
+      "192.0.513",
+      "192.513",
+      "0300.0.2.1",
+      "030000001001",
+      "192.0.2.1..",
+      "192.0.2.1:80:80",
+      "[192.0.2.1]",
+    ]) {
+      expect(scope.match(host), host).toBeNull();
+    }
+    for (const host of ["192.0.2", "192.0.2.1.5", "192.0.2.256", "1.2.3", "127.1", "010.0.0.1", "0x7f.0.0.1"]) {
+      expect(scope.match(host), host).toBeNull();
+    }
+    expect(scope.match("192.0.2.1")?.name).toBe("main");
+    // In hexadecimal the last label is not all digits, so such a host has the form of a name. No entry can
+    // name it, as the tests of the entries show, so it is in no scope either.
+    for (const host of ["0x7f", "0x7f.0x0.0x0.0x1", "192.0.2.0x1", "0xc0.0x0.0x2.0x1"]) {
+      expect(scope.match(host), host).toBeNull();
+    }
   });
 
-  test("only http and https addresses can be in scope", () => {
-    expect(scope.matchUrl(new URL("https://example.com/a"))?.name).toBe("main");
-    expect(scope.matchUrl(new URL("http://example.com:8080/a"))?.name).toBe("main");
-    expect(scope.matchUrl(new URL("ftp://example.com/a"))).toBeNull();
-    expect(scope.matchUrl(new URL("file:///etc/hosts"))).toBeNull();
-    expect(scope.matchUrl(new URL("https://example.com@evil.test/"))).toBeNull();
-    expect(scope.matchUrl(new URL("https://evil.test/https://example.com/"))).toBeNull();
+  test("rule 24: a host that is not ASCII, or has a character an entry cannot have, is in no scope", () => {
+    for (const host of [
+      "bücher.example",
+      "BÜCHER.example",
+      "www.exämple.com",
+      "\u{ff45}xample.com",
+      "www.example.\u{212a}om",
+      // The Kelvin sign turns into a small "k" when small letters are made, which would give a name in scope.
+      "xn--bcher-\u{212a}va.example",
+      "example\u{3002}com",
+      "www\u{2024}example.com",
+      "exa%6dple.com",
+      "%65xample.com",
+      "www.example.com%00",
+      "www_.example.com-",
+      "-www.example.com",
+      "www-.example.com",
+      "*.example.com",
+      "www.example.com,",
+      "[example.com]",
+      "[2001:db8::1",
+      "[2001:db8::1]x",
+      "example.com:80a",
+      "example.com:99999",
+      "example.com::80",
+      `${"a".repeat(64)}.example.com`,
+      `${"a.".repeat(125)}example.com`,
+    ]) {
+      expect(scope.match(host), JSON.stringify(host)).toBeNull();
+    }
+    expect(scope.match(`${"a".repeat(63)}.example.com`)?.name).toBe("main");
+    expect(scope.match("a_b.example.com")?.name).toBe("main");
+    expect(scope.match("_a.example.com")?.name).toBe("main");
+  });
+
+  test("an address is in scope by its host as written, and only an http or https address has one", () => {
+    for (const address of [
+      "https://example.com/a",
+      "http://example.com:8080/a",
+      "HTTPS://EXAMPLE.COM/a",
+      "https://www.example.com./a",
+      "https://example.com",
+      "https://example.com?x=1",
+      "https://example.com#f",
+      "https://example.com:/a",
+      "https://[2001:db8::1]/a",
+      "https://[2001:DB8::1]:8443/a",
+      "https://[::ffff:192.0.2.1]/a.js",
+      "https://192.0.2.1/a.js",
+      "https://192.0.2.1./a.js",
+      "https://example.com/redirect?to=https://evil.test/",
+    ]) {
+      expect(scope.matchAddress(address)?.name, address).toBe("main");
+    }
+    for (const address of [
+      "ftp://example.com/a",
+      "file:///etc/hosts",
+      "//example.com/a",
+      "example.com/a",
+      "https:/example.com/a",
+      "https:example.com",
+      "https:\\\\example.com/a",
+      "https://example.com\\a",
+      "https://example.com@evil.test/",
+      "https://evil.test/https://example.com/",
+      ["https://user", "pw@example.com/a"].join(":"),
+      " https://example.com/a",
+      "https://example.com /a",
+      "https://exa%6dple.com/a",
+      "https://bücher.example/a",
+      "https://3221225985/a.js",
+      "https://0xc0.0.2.1/a.js",
+      "https://192.0.2.1../a.js",
+      "https://192.0.2.01/a.js",
+      "https://[192.0.2.1]/a.js",
+      "https://example.com:99999/a",
+      "https:///example.com/a",
+    ]) {
+      expect(scope.matchAddress(address), JSON.stringify(address)).toBeNull();
+    }
+    expect(hostOfAddress("https://Example.com:443/x")).toEqual({ kind: "name", name: "example.com" });
+    expect(hostOfAddress("http://192.0.2.1")).toEqual({ kind: "ip", address: { version: 4, value: 0xc0000201n } });
+    expect(hostOfAddress("https://3221225985/")).toBeNull();
   });
 });
 
-describe("entries, rules 9, 10 and 18", () => {
+describe("entries, rules 9, 10, 18 and 23", () => {
   test("rule 9: an entry is a bare host, a wildcard, an IP address or a range, and nothing else", () => {
     const refused: Array<[string, string]> = [
       ["https://example.com", "has a scheme"],
@@ -322,12 +511,6 @@ describe("entries, rules 9, 10 and 18", () => {
       ["192.0.2.1\0", "has a control character"],
       ["192.0.2.0/28\0", "has a control character"],
       ["", "is empty"],
-      ["example.com?x=1", "is not a valid host name"],
-      ["example.com#top", "is not a valid host name"],
-      ["exa%6dple.com", "is not a valid host name"],
-      ["-bad-.example.com", "is not a valid host name"],
-      ["a..example.com", "is not a valid host name"],
-      ["*.", "is not a valid host name"],
       ["fe80::1%eth0", "is not a valid IPv6 address"],
       ["*", 'uses "*" in a place that is not allowed'],
       ["*example.com", 'uses "*" in a place that is not allowed'],
@@ -347,10 +530,10 @@ describe("entries, rules 9, 10 and 18", () => {
     ]);
   });
 
-  test("rule 9: every allowed form loads, in the form that hosts are compared in", () => {
+  test("every allowed form loads, in small letters and without the trailing dot", () => {
     const scope = parseScope(
       base(
-        '    include: ["Example.COM.", "*.Example.com", "localhost", "198.51.100.0/24", "198.51.100.7", "2001:db8::1", "2001:DB8::/32", "bücher.example"]\n    exclude: []',
+        '    include: ["Example.COM.", "*.Example.com", "localhost", "198.51.100.0/24", "198.51.100.7", "2001:db8::1", "2001:DB8::/32", "XN--Bcher-KVA.example"]\n    exclude: []',
       ),
     );
     expect(scope.programmes[0]?.include).toEqual([
@@ -366,6 +549,156 @@ describe("entries, rules 9, 10 and 18", () => {
     expect(scope.programmes[0]?.exclude).toEqual([]);
   });
 
+  test("rule 23: entries are ASCII, and an xn-- label is a label like any other", () => {
+    const notAscii = 'is not ASCII. For a name with other letters, write its "xn--" form.';
+    for (const text of [
+      "bücher.example",
+      "*.bücher.example",
+      "BÜCHER.example",
+      "\u{ff10}.example.com",
+      "example\u{3002}com",
+      "www.example.\u{212a}om",
+      "exa\u{200b}mple.com",
+      "exa\u{ad}mple.com",
+      "\u{430}.example.com",
+      "192.0.2.\u{661}",
+      "192.0.2.0/2\u{ff18}",
+    ]) {
+      const found = entry(text);
+      expect(found, JSON.stringify(text)).toHaveLength(1);
+      expect(found[0], JSON.stringify(text)).toMatch(/^programmes\[0\]\.include\[0\]: "/);
+      expect(found[0]?.endsWith(`" ${notAscii}`), `${JSON.stringify(text)}: ${found[0]}`).toBe(true);
+    }
+    expect(entry("bücher.example")).toEqual([`programmes[0].include[0]: "bücher.example" ${notAscii}`]);
+    // The label is not decoded and not checked: one that stands for no name at all loads too.
+    const scope = parseScope(
+      base('    include: ["xn--bcher-kva.example", "xn--a.example", "*.xn--zz--zz.example", "XN--90AE.example"]'),
+    );
+    expect(scope.programmes[0]?.include).toEqual([
+      { kind: "host", host: "xn--bcher-kva.example" },
+      { kind: "host", host: "xn--a.example" },
+      { kind: "wildcard", suffix: "xn--zz--zz.example" },
+      { kind: "host", host: "xn--90ae.example" },
+    ]);
+    expect(scope.match("xn--bcher-kva.example")?.name).toBe("a");
+    expect(scope.match("bücher.example")).toBeNull();
+    expect(scope.match("x.xn--zz--zz.example")?.name).toBe("a");
+  });
+
+  test("rule 23: the form of a host name", () => {
+    const notOne =
+      "is not a host name. A host name is at most 253 characters long, in labels of 1 to 63 letters, digits, hyphens and underscores that do not begin or end with a hyphen.";
+    const digits =
+      "ends in a label of digits, as an IP address does, and is not one. An IPv4 address is four decimal numbers without leading zeros.";
+    const fine = [
+      "example.com",
+      "example.com.",
+      "localhost",
+      "com",
+      "a_b.example.com",
+      "_dmarc.example.com",
+      "a_.example.com",
+      "a-b.example.com",
+      "a--b.example.com",
+      "1.example.com",
+      "123.example",
+      "1a.2b.3c",
+      "a.0x1f",
+      "0x7g",
+      "0x7f.example",
+      "0x100000000",
+      `${"a".repeat(63)}.example.com`,
+      `${"a.".repeat(126)}a`,
+      `${"a.".repeat(126)}a.`,
+    ];
+    for (const text of fine) {
+      expect(entry(text), text).toEqual([]);
+      expect(entry(`*.${text}`), text).toEqual([]);
+    }
+    expect(`${"a.".repeat(126)}a`.length).toBe(253);
+    const wrong: Array<[string, string]> = [
+      ["-bad.example.com", notOne],
+      ["bad-.example.com", notOne],
+      ["-.example.com", notOne],
+      ["a..example.com", notOne],
+      [".example.com", notOne],
+      ["example.com..", notOne],
+      [".", notOne],
+      ["xn--.example", notOne],
+      ["exa%6dple.com", notOne],
+      ["example.com?x=1", notOne],
+      ["example.com#top", notOne],
+      ["exa!mple.com", notOne],
+      ["example.com,example.org", notOne],
+      ["exa\\mple.com", notOne],
+      [`${"a".repeat(64)}.example.com`, notOne],
+      [`${"a.".repeat(126)}ab`, notOne],
+      ["example.123", digits],
+      ["123", digits],
+      ["1.2.3", digits],
+      ["a.b.1", digits],
+      ["example.0", digits],
+    ];
+    for (const [text, reason] of wrong) {
+      const found = entry(text);
+      expect(found, text).toHaveLength(1);
+      expect(found[0], text).toMatch(/^programmes\[0\]\.include\[0\]: "/);
+      expect(found[0]?.endsWith(` ${reason}`), `${text}: ${found[0]}`).toBe(true);
+    }
+    expect(entry("-bad.example.com")).toEqual([`programmes[0].include[0]: "-bad.example.com" ${notOne}`]);
+    expect(entry("*.")).toEqual([`programmes[0].include[0]: "*." ${notOne}`]);
+    expect(entry("*.123")).toEqual([`programmes[0].include[0]: "*.123" ${digits}`]);
+  });
+
+  test("rule 23: what is nearly an IPv4 address is no entry", () => {
+    // Each of these is an address to software that translates such notations. Here it is neither an address,
+    // which has four decimal parts without leading zeros, nor a host name, which does not end in digits.
+    const digits =
+      "ends in a label of digits, as an IP address does, and is not one. An IPv4 address is four decimal numbers without leading zeros.";
+    for (const text of [
+      "0x7f.1",
+      "010.0.0.1",
+      "3221225985",
+      "127.1",
+      "0177.0.0.1",
+      "192.0.2.1.",
+      "192.0.2.256",
+      "192.0.2",
+      "192.0.2.1.5",
+      "0xc0.0.2.1",
+      "192.0.2.01",
+    ]) {
+      expect(entry(text), text).toEqual([`programmes[0].include[0]: "${text}" ${digits}`]);
+    }
+  });
+
+  test("an IPv4 address in hexadecimal is no entry either, though no rule names it", () => {
+    // By rule 23 these have the form of a host name: the last label is not all digits. A URL parser and a
+    // resolver read each as an IPv4 address, so as a name the entry would match nothing that is ever requested,
+    // and an exclude written this way would exclude nothing. The refusal is kept for that reason.
+    const unusual = "is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.";
+    for (const text of [
+      "0x7f",
+      "0x7f.",
+      "0xc0000201",
+      "0XC0000201",
+      "192.0.2.0x1",
+      "0xc0.0x0.0x2.0x1",
+      "1.0x7f",
+      "0x",
+    ]) {
+      expect(entry(text), text).toEqual([`programmes[0].include[0]: "${text}" ${unusual}`]);
+      expect(entry(`*.${text}`), text).toEqual([`programmes[0].include[0]: "*.${text}" ${unusual}`]);
+      expect(problems(base(`    include: ["example.com"]\n    exclude: ["${text}"]`)), text).toEqual([
+        `programmes[0].exclude[0]: "${text}" ${unusual}`,
+      ]);
+    }
+    // What no software reads as an address is a name like any other.
+    for (const text of ["a.0x1f", "0x7g", "0x7f.example", "x0x7f", "0x100000000", "example.0x"]) {
+      expect(entry(text), text).toEqual([]);
+    }
+  });
+
   test("rule 10: a range is written with its network address", () => {
     for (const range of ["192.0.2.0/28", "192.0.2.1/32", "0.0.0.0/0", "2001:db8::/32", "::/0"]) {
       expect(entry(range), range).toEqual([]);
@@ -378,6 +711,9 @@ describe("entries, rules 9, 10 and 18", () => {
     expect(entry("2001:db8::/129")[0]).toContain("the prefix length is above 128");
     expect(entry("192.0.2.0/")[0]).toContain("the prefix length is not a number");
     expect(entry("192.0.2.0/2x")[0]).toContain("the prefix length is not a number");
+    // The address of a range is an address in its plain form too.
+    expect(entry("192.0.02.0/28")[0]).toContain("has a path");
+    expect(entry("3221225984/28")[0]).toContain("has a path");
   });
 
   test("rule 18: an entry is written in its plain form", () => {
@@ -420,19 +756,9 @@ describe("entries, rules 9, 10 and 18", () => {
       ]);
     }
   });
-
-  test("an address in a notation that only some software reads as one is refused as an entry", () => {
-    // No rule names these. To the URL parser and to a resolver each of them is an IP address, so as a host
-    // name such an entry could match nothing, and an exclude written that way would exclude nothing.
-    for (const text of ["0x7f.1", "010.0.0.1", "3221225985", "127.1", "0177.0.0.1", "192.0.2.1."]) {
-      expect(entry(text), text).toEqual([
-        `programmes[0].include[0]: "${text}" is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.`,
-      ]);
-    }
-  });
 });
 
-describe("lists, keys and names, rules 11, 12, 21 and 22", () => {
+describe("lists, keys and names, rules 11, 12, 21, 22 and 25", () => {
   test("rule 11: include and exclude are lists of strings, and a key with no value is an error", () => {
     expect(problems(base("    include:"))).toEqual([
       "programmes[0].include: has no value. It must be a list of strings.",
@@ -485,10 +811,10 @@ describe("lists, keys and names, rules 11, 12, 21 and 22", () => {
       "programmes[0].request.rate_limit: has no value. Leave the key out, or give it a mapping.",
     ]);
     expect(problems(withRequest("rate_limit: { requests_per_second: }"))[0]).toContain(
-      "requests_per_second: must be a positive number",
+      "requests_per_second: must be a number above 0 and up to 1000",
     );
     expect(problems(withRequest("rate_limit: { concurrency: }"))[0]).toContain(
-      "concurrency: must be a positive whole number",
+      "concurrency: must be a whole number from 1 to 1000",
     );
     // An empty mapping is a value: a block that sets nothing.
     expect(problems(withRequest("rate_limit: {}"))).toEqual([]);
@@ -570,7 +896,7 @@ describe("lists, keys and names, rules 11, 12, 21 and 22", () => {
       [
         "version: 1",
         "programmes:",
-        ...names.map((name, index) => `  - name: ${JSON.stringify(name)}\n    include: ["h${index}.example.com"]`),
+        ...names.map((name, index) => `  - name: ${yq(name)}\n    include: ["h${index}.example.com"]`),
       ].join("\n");
     expect(problems(file(["a", "b", "a", "a"]))).toEqual([
       'programmes[2].name: "a" is already the name of programmes[0].',
@@ -627,9 +953,12 @@ describe("lists, keys and names, rules 11, 12, 21 and 22", () => {
     ]) {
       expect(problems(file([fine])), fine).toEqual([]);
     }
-    // A name need not be in quotes when it is a word that YAML reads as a string.
+    // A name need not be in quotes when it is a plain word. A name of several words does (rule 19).
     expect(parseScope(named("example-programme")).programmes[0]?.name).toBe("example-programme");
-    expect(parseScope(named("Example programme 2026")).programmes[0]?.name).toBe("Example programme 2026");
+    expect(parseScope(named('"Example programme 2026"')).programmes[0]?.name).toBe("Example programme 2026");
+    expect(problems(named("Example programme 2026"))).toEqual([
+      'programmes[0].name: must be in quotes: "Example programme 2026" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+    ]);
     expect(problems('version: 1\nprogrammes:\n  - include: ["example.com"]')).toEqual([
       "programmes[0].name: missing. A name has 1 to 100 printable characters.",
     ]);
@@ -743,6 +1072,78 @@ describe("lists, keys and names, rules 11, 12, 21 and 22", () => {
     expect(parseScopeBytes(marked).programmes).toHaveLength(1);
     expect(problems(base('    include: ["example.com"]\n').replaceAll("\n", "\r\n"))).toEqual([]);
   });
+
+  test("rule 25: no control character but tabs and line ends, and no line or paragraph separator", () => {
+    const told = (code: number, line: number): string =>
+      `The file has the character U+${code.toString(16).toUpperCase().padStart(4, "0")} in it, at line ${line}. Besides tabs and line ends, a scope file holds no control character and no line or paragraph separator, in comments either.`;
+    const one = base('    include: ["example.com"]');
+    for (const code of [0x00, 0x01, 0x07, 0x08, 0x0b, 0x0c, 0x0e, 0x1b, 0x1f, 0x7f, 0x80, 0x85, 0x9f, 0x2028, 0x2029]) {
+      const character = String.fromCodePoint(code);
+      const places: Array<[file: string, line: number]> = [
+        [`# a note${character}\n${one}`, 1],
+        [`${one} # a note ${character} with it`, 4],
+        [base(`    include: ["exam${character}ple.com"]`), 4],
+        [`version: 1\nprogrammes:\n  - name: "a${character}b"\n    include: ["example.com"]`, 3],
+        [withRequest(`user_agent: "tool/1.0${character}"`), 6],
+        [`${one}\n${character}`, 5],
+        [`${character}${one}`, 1],
+      ];
+      for (const [file, line] of places) {
+        const where = `U+${code.toString(16)} at line ${line}`;
+        expect(problems(file), where).toEqual([told(code, line)]);
+        expect(() => parseScopeBytes(new TextEncoder().encode(file)), where).toThrow(told(code, line));
+      }
+    }
+    // The first one is named, and it is the only problem, however many there are.
+    expect(problems(`# \x01\n# \x02\n${"\0".repeat(5000)}`)).toEqual([told(1, 1)]);
+    // Lines are counted by any of the three line ends.
+    expect(problems("version: 1\r\nprogrammes:\r  - name: a\n# \x85")).toEqual([told(0x85, 4)]);
+
+    // A carriage return ends a line, with or without a line feed after it, as YAML has it.
+    const plain = parseScope(one).programmes;
+    for (const end of ["\r\n", "\r"]) {
+      expect(parseScope(`${one}\n`.replaceAll("\n", end)).programmes, JSON.stringify(end)).toEqual(plain);
+      expect(parseScope(`# a note${end}${one}${end}# and one more${end}`).programmes, JSON.stringify(end)).toEqual(
+        plain,
+      );
+    }
+    // So a note ends there too, and the key on the next line counts.
+    const hidden = parseScope(
+      'version: 1\nprogrammes:\n  - name: a\n    include: ["*.example.com"] # a note\r    exclude: ["status.example.com"]\n',
+    );
+    expect(hidden.programmes[0]?.exclude).toEqual([{ kind: "host", host: "status.example.com" }]);
+    expect(hidden.match("status.example.com")).toBeNull();
+    expect(hidden.match("www.example.com")?.name).toBe("a");
+    // A string with one in it runs over two lines, and the place of a mistake counts it as a line end.
+    expect(problems(named('"a\r      b"'))).toEqual([
+      "programmes[0].name: runs over more than one line. Write it on one line.",
+    ]);
+    expect(problems(named('"a\rb"'))[0]).toMatch(/^The file is not valid YAML: .* at line 3, column \d+\.$/);
+    expect(problems('version: 1\rprogrammes:\r  - name: a\r    include: ["example.com"]\r    excludes: []\r')).toEqual([
+      'programmes[0]: unknown key "excludes". Allowed: name, include, exclude, request.',
+    ]);
+    expect(problems("version: 1\rprogrammes:\r  - name: &x a\r")).toEqual([
+      "An anchor (&x) at line 3. Anchors are not read; write a value out where it is used.",
+    ]);
+
+    // Tabs and line ends of either kind are fine, and so is every character that is neither kind of thing.
+    const fine = [
+      `${one}\t# a tab before the note, and one\tin it`,
+      `${one}\n    request: { user_agent: "tool/1.0\tand a tab" }`,
+      `${one}\n`.replaceAll("\n", "\r\n"),
+      `${one} # caf\u{e9} \u{a0}\u{ad}\u{200b}\u{202e}\u{3000}\u{fffd}\u{1f600}`,
+    ];
+    for (const file of fine) expect(problems(file), JSON.stringify(file)).toEqual([]);
+    // Written as an escape in double quotes, such a character is not in the file. It is judged where it arrives.
+    expect(problems(named('"a\\x85b"'))).toEqual([
+      'programmes[0].name: has a character in it that does not print ("\\u{85}"). A name has 1 to 100 printable characters.',
+    ]);
+    expect(problems(`${one} # the text \\x85 and \\u2028 in a note`)).toEqual([]);
+    // A byte order mark is accepted at the very start, and there it is no part of the first key.
+    expect(problems(`\u{feff}${one}`)).toEqual([]);
+    const marked = Uint8Array.from([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(one)]);
+    expect(parseScopeBytes(marked).programmes).toHaveLength(1);
+  });
 });
 
 describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
@@ -816,6 +1217,19 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
     ]) {
       expect(problems(withRequest(`headers: { ${JSON.stringify(name)}: "a" }`)), name).toEqual([]);
     }
+    // Without quotes a header name is a plain word like any other string (rule 19).
+    const plain = parseScope(
+      withRequest('headers:\n        X-Research: "a"\n        x_research.v2: "b"\n        Cookie: "c"'),
+    );
+    expect(Object.keys(plain.programmes[0]?.request.headers ?? {})).toEqual(["X-Research", "x_research.v2", "Cookie"]);
+    expect(
+      problems(withRequest('headers:\n        yes: "v"\n        123: "v"\n        _a: "v"\n        X-Ok: "v"')),
+    ).toEqual([
+      'programmes[0].request.headers: the header name "yes" must be in quotes: "yes" is a word that YAML may read as something other than a string.',
+      'programmes[0].request.headers: the header name "123" must be in quotes: "123" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+      'programmes[0].request.headers: the header name "_a" must be in quotes: "_a" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+    ]);
+    expect(problems(withRequest('headers: { "yes": "v", "123": "v", "_a": "v", ' + "'null': \"v\" }"))).toEqual([]);
     // Any token is a name, the ones that are special to a programming language included.
     const scope = parseScope(withRequest('headers: { "__proto__": "p", "constructor": "c", "toString": "t" }'));
     expect(Object.entries(scope.programmes[0]?.request.headers ?? {})).toEqual([
@@ -860,7 +1274,6 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
       ['"a\\r\\nX-Evil: 1"', `has a line break in it. ${line}`],
       ['"a\\rb"', `has a line break in it. ${line}`],
       ['"handle\\n"', `has a line break in it. ${line}`],
-      ["|\n        handle", `has a line break in it. ${line}`],
       ['"a\\0b"', `has a control character in it ("\\u0000"). ${line}`],
       ['"a\\x01b"', `has a control character in it ("\\u0001"). ${line}`],
       ['"a\\x1bb"', `has a control character in it ("\\u001b"). ${line}`],
@@ -869,6 +1282,7 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
       ['"日本"', `has "日" in it, which is not an ASCII character. ${line}`],
       ['"a\\x85b"', `has "\\u{85}" in it, which is not an ASCII character. ${line}`],
       ['"a\u{a0}b"', `has "\\u{a0}" in it, which is not an ASCII character. ${line}`],
+      ['"a\\u2028b"', `has "\\u{2028}" in it, which is not an ASCII character. ${line}`],
       ['""', `is empty. ${line}`],
       ["''", `is empty. ${line}`],
       ['" a"', `begins or ends with a space or a tab. ${line}`],
@@ -876,14 +1290,27 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
       ['"\\ta"', `begins or ends with a space or a tab. ${line}`],
       ['"a\\t"', `begins or ends with a space or a tab. ${line}`],
       ['"   "', `begins or ends with a space or a tab. ${line}`],
+      // How the value is written comes first (rule 19): in quotes or as a plain word, on one line, and not as a block.
+      [
+        "tool/1.0",
+        'must be in quotes: "tool/1.0" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+      ],
+      [
+        "a b",
+        'must be in quotes: "a b" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+      ],
+      [
+        "7",
+        'must be in quotes: "7" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+      ],
+      ["on", 'must be in quotes: "on" is a word that YAML may read as something other than a string.'],
+      ['"a\n          b"', "runs over more than one line. Write it on one line."],
+      ["|\n          handle", 'is written as a block, after "|" or ">". Write it on one line, in quotes.'],
+      ["|-\n          handle", 'is written as a block, after "|" or ">". Write it on one line, in quotes.'],
+      [">-\n          handle", 'is written as a block, after "|" or ">". Write it on one line, in quotes.'],
     ];
-    // A value that starts with "|" is a block of lines, and is written under its key.
-    const header = (yaml: string): string =>
-      yaml.startsWith("|")
-        ? withRequest(`headers:\n        X-Research: ${yaml.replace("\n", "\n  ")}`)
-        : withRequest(`headers: { "X-Research": ${yaml} }`);
     for (const [yaml, reason] of wrong) {
-      expect(problems(header(yaml)), yaml).toEqual([
+      expect(problems(withRequest(`headers:\n        X-Research: ${yaml}`)), yaml).toEqual([
         `programmes[0].request.headers: the value of "X-Research" ${reason}`,
       ]);
       expect(problems(withRequest(`user_agent: ${yaml}`)), yaml).toEqual([
@@ -900,12 +1327,12 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
       '"7"',
       "'it''s'",
       "handle",
-      "tool/1.0",
-      "|-\n        handle",
+      "tool-1.0_x",
       `"${" !#$%&'()*+,-./0123456789:;<=>?@ABCXYZ[]^_abcxyz{|}~".trim()}"`,
     ];
     for (const yaml of fine) {
       expect(problems(withRequest(`user_agent: ${yaml}`)), yaml).toEqual([]);
+      expect(problems(withRequest(`headers:\n        X-Research: ${yaml}`)), yaml).toEqual([]);
     }
     const scope = parseScope(
       withRequest(
@@ -918,25 +1345,41 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
     });
   });
 
-  test("rules 14 and 20: numbers are written plainly", () => {
+  test("rules 14 and 20: numbers are written plainly, and within bounds", () => {
     const limits = (text: string) => parseScope(withRequest(`rate_limit: ${text}`)).programmes[0]?.request;
     expect(limits("{ requests_per_second: 0.5, concurrency: 1 }")).toMatchObject({
       requestsPerSecond: 0.5,
       concurrency: 1,
     });
     expect(limits("{ requests_per_second: 25 }")).toMatchObject({ requestsPerSecond: 25, concurrency: 4 });
-    expect(limits("{ requests_per_second: 2.50 }")).toMatchObject({ requestsPerSecond: 2.5 });
-    expect(limits("{ requests_per_second: 0.001 }")).toMatchObject({ requestsPerSecond: 0.001 });
-    expect(limits("{ requests_per_second: 10.0 }")).toMatchObject({ requestsPerSecond: 10 });
     expect(limits("{ concurrency: 16 }")).toMatchObject({ requestsPerSecond: 2, concurrency: 16 });
     expect(limits("{}")).toMatchObject({ requestsPerSecond: 2, concurrency: 4 });
-    // A number too large to hold is the largest there is, which is as good as no limit.
-    expect(limits(`{ concurrency: ${"9".repeat(400)} }`)?.concurrency).toBe(Number.MAX_VALUE);
+    // A rate has up to four digits, up to three more after a point, and is above 0 and at most 1000.
+    const rates: Array<[string, number]> = [
+      ["1", 1],
+      ["2.5", 2.5],
+      ["2.50", 2.5],
+      ["10.0", 10],
+      ["0.001", 0.001],
+      ["0.010", 0.01],
+      ["0.5", 0.5],
+      ["999.999", 999.999],
+      ["1000", 1000],
+      ["1000.0", 1000],
+      ["1000.000", 1000],
+    ];
+    for (const [text, value] of rates) {
+      expect(limits(`{ requests_per_second: ${text} }`)?.requestsPerSecond, text).toBe(value);
+    }
+    // The number of requests in flight has up to four digits and is 1 to 1000.
+    for (const text of ["1", "2", "10", "999", "1000"]) {
+      expect(limits(`{ concurrency: ${text} }`)?.concurrency, text).toBe(Number(text));
+    }
 
     const rate =
-      "programmes[0].request.rate_limit.requests_per_second: must be a positive number in plain digits without quotes, such as 2 or 0.5.";
+      "programmes[0].request.rate_limit.requests_per_second: must be a number above 0 and up to 1000, in plain digits without quotes, with at most three digits after the point, such as 2 or 0.5.";
     const whole =
-      "programmes[0].request.rate_limit.concurrency: must be a positive whole number in plain digits without quotes, such as 4.";
+      "programmes[0].request.rate_limit.concurrency: must be a whole number from 1 to 1000, in plain digits without quotes, such as 4.";
     const never = [
       "-1",
       "+2",
@@ -955,11 +1398,14 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
       '"2"',
       "'2'",
     ];
-    const neither = [...never, "true", "~", "null", "[2]", "{}", "two", "2 3", "2,5"];
-    for (const value of [...neither, "0", "0.0", "0.000", "-0.5", ".5", "2.", "1.2.3", "0.5e1"]) {
+    // Too large, in a few digits or in hundreds of them: none of these is read as the largest number there is.
+    const tooLarge = ["1001", "9999", "10000", "99999999999999999999", "9".repeat(400), `1${"0".repeat(400)}`];
+    const neither = [...never, ...tooLarge, "true", "~", "null", "[2]", "{}", "two", "2 3", "2,5", "|\n          2"];
+    const noRate = ["0", "0.0", "0.00", "0.000", "-0.5", ".5", "2.", "1.2.3", "0.5e1", "0.0001", "1.2345", "1000.001"];
+    for (const value of [...neither, ...noRate, "1001.0", "10000.5", `0.${"0".repeat(400)}1`, `${"9".repeat(400)}.5`]) {
       expect(problems(withRequest(`rate_limit:\n        requests_per_second: ${value}`)), value).toEqual([rate]);
     }
-    for (const value of [...neither, "0", "4.0", "3.0", "2.5", "0.5", "04", "4."]) {
+    for (const value of [...neither, "0", "4.0", "3.0", "2.5", "0.5", "04", "4.", "1000.0"]) {
       expect(problems(withRequest(`rate_limit:\n        concurrency: ${value}`)), value).toEqual([whole]);
     }
     const version = (value: string): string[] =>
@@ -991,162 +1437,245 @@ describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
   });
 });
 
-describe("words without quotes, rule 19", () => {
-  const WORDS: Array<[word: string, reading: string]> = [
-    ...["yes", "Yes", "YES", "no", "No", "NO", "on", "On", "ON", "off", "Off", "OFF"].map(
-      (word) => [word, "a truth value"] as [string, string],
-    ),
-    ...["true", "True", "TRUE", "false", "False", "FALSE", "y", "Y", "n", "N"].map(
-      (word) => [word, "a truth value"] as [string, string],
-    ),
-    ...["null", "Null", "NULL", "~"].map((word) => [word, "an empty value"] as [string, string]),
-    ...[
-      "0",
-      "7",
-      "123",
-      "-1",
-      "+1",
-      "010",
-      "00",
-      "1_000",
-      "1__",
-      "0x10",
-      "0xFF",
-      "0o7",
-      "0b101",
-      "1:30",
-      "190:20:30",
-    ].map((word) => [word, "a number"] as [string, string]),
-    ...[
-      "1.5",
-      "1.",
-      ".5",
-      "-.5",
-      "1e3",
-      "1E3",
-      "1.5e-3",
-      "6.8523015e+5",
-      "1_0.5",
-      "190:20:30.15",
-      ".inf",
-      "-.Inf",
-      ".NaN",
-    ].map((word) => [word, "a number"] as [string, string]),
-    ...["2026-01-01", "2001-12-14t21:59:43.10-05:00", "2001-12-14 21:59:43.10 -5", "2001-12-15 2:59:43.10"].map(
-      (word) => [word, "a date"] as [string, string],
-    ),
-  ];
-  // Words that every reader of YAML takes for a string, and that need no quotes.
+describe("strings, rule 19", () => {
+  const notPlain =
+    "is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.";
+  /** Every way to write a word in capitals and small letters. */
+  const capitalisations = (word: string): string[] =>
+    [...word].reduce<string[]>(
+      (all, letter) => all.flatMap((start) => [start + letter.toLowerCase(), start + letter.toUpperCase()]),
+      [""],
+    );
+  const RESERVED = ["y", "n", "yes", "no", "on", "off", "true", "false", "null"].flatMap(capitalisations);
+
+  // Words that need no quotes: a letter, then letters, digits, dots, hyphens and underscores.
   const PLAIN = [
     "handle",
+    "A",
+    "z",
     "name-1",
     "v1.2.3",
-    "1.2.3",
-    "1.2.3.4",
-    "tool/1.0",
     "a1",
-    "1a",
-    "12ab",
     "e3",
-    "1e",
-    "0x",
-    "0xZZ",
+    "example_programme-2.v1",
+    "a-",
+    "a.",
+    "a_",
+    "a..b",
+    "a--b",
+    "a__b",
+    "Z9",
+    "xn--bcher-kva",
+    // Words that only begin like one of the nine, or hold one.
     "yes-no",
     "nulls",
     "truthy",
     "No.",
-    "o",
-    "2026-1-1",
-    "2026-01-01x",
-    "12:60",
-    "1:2:3:4:5:6:7:x",
-    "--",
-    ".",
-    "..",
-    "+",
-    "_",
-    "=",
-    "TRUE.",
+    "on_",
+    "offline",
+    "ye",
+    "tru",
     "nul",
-    "08_9",
-    "0_8",
-    "._1",
-    "1.2e",
-    "0b2",
-    "0o8",
+    "y1",
+    "n-",
+    "TRUE.",
+    "Null0",
+    "yess",
+    "o",
+    "x.yes",
+    "false-",
   ];
 
-  test("a word that YAML 1.1 or 1.2 reads as something else is refused where a string is expected", () => {
-    for (const [word, reading] of WORDS) {
-      const told = `must be a string, and "${word}" without quotes is ${reading} to YAML. Put it in quotes.`;
+  // Everything else is written in quotes.
+  const NEEDS_QUOTES = [
+    // Numbers, dates and addresses, in any notation.
+    ...["0", "7", "123", "-1", "+1", "010", "1_000", "0x10", "0o7", "+0o7", "0b101", "1:30", "0:30", "190:20:30"],
+    ...["1.5", "1.", ".5", "1e3", ".inf", "-.Inf", ".NaN", "2026-01-01", "2026-1-1", "2001-12-14t21:59:43.10-05:00"],
+    ...["1.2.3", "1.2.3.4", "192.0.2.1", "192.0.2.0/28", "2001:db8::1", "::1", "1a", "12ab", "0x", "09_", "08_9"],
+    // Words that begin with something other than a letter.
+    ...["_", "_a", "-a", "--", ".", "..", ".a", "+", "=", "~", "<<", "?a"],
+    // Words with a space, or with punctuation other than dots, hyphens and underscores.
+    ...["a b", "a  b", "two words here", "tool/1.0", "a,b", "a#b", "a:b", "a@b", "a+b", "a=b", "a(b)", "a;b", "a!b"],
+    ...["a$b", "a%b", "a&b", "a*b", "a?b", "a^b", "a|b", "a~b", "a<b", "a>b", "a'b", 'a"b', "a\\b", "a[b]", "a{b}"],
+    // Letters and digits that are not ASCII.
+    ...["é", "éa", "aé", "naïve", "日本", "\u{ff21}", "\u{430}", "a\u{ff11}", "a\u{a0}b", "a\u{200b}b"],
+  ];
+
+  test("the nine words that YAML may read as something else need quotes, in any capitalisation", () => {
+    expect(RESERVED).toHaveLength(92);
+    expect(new Set(RESERVED).size).toBe(92);
+    for (const word of RESERVED) {
+      const told = `must be in quotes: "${word}" is a word that YAML may read as something other than a string.`;
       expect(problems(named(word)), word).toEqual([`programmes[0].name: ${told}`]);
       expect(problems(base(`    include:\n      - ${word}`)), word).toEqual([`programmes[0].include[0]: ${told}`]);
-      expect(problems(base(`    include: ["example.com"]\n    exclude:\n      - ${word}`)), word).toEqual([
+      expect(problems(base(`    include: ["example.com"]\n    exclude: [${word}]`)), word).toEqual([
         `programmes[0].exclude[0]: ${told}`,
       ]);
       expect(problems(withRequest(`user_agent: ${word}`)), word).toEqual([`programmes[0].request.user_agent: ${told}`]);
       expect(problems(withRequest(`headers:\n        X-Research: ${word}`)), word).toEqual([
         `programmes[0].request.headers: the value of "X-Research" ${told}`,
       ]);
-      // A header name is a string too.
-      if (!word.includes(":") && !word.includes(" ")) {
-        expect(problems(withRequest(`headers:\n        ${word}: "v"`)), word).toEqual([
-          `programmes[0].request.headers: "${word}" without quotes is ${reading} to YAML. Put the header name in quotes.`,
-        ]);
-      }
+      expect(problems(withRequest(`headers:\n        ${word}: "v"`)), word).toEqual([
+        `programmes[0].request.headers: the header name "${word}" ${told}`,
+      ]);
     }
   });
 
   test("in quotes the same words are strings", () => {
-    for (const [word] of WORDS) {
-      for (const quotedWord of [JSON.stringify(word), `'${word}'`]) {
-        expect(parseScope(named(quotedWord)).programmes[0]?.name, word).toBe(word);
+    for (const word of RESERVED) {
+      for (const inQuotes of [`"${word}"`, `'${word}'`]) {
         const scope = parseScope(
-          withRequest(`user_agent: ${quotedWord}\n      headers: { "X-Research": ${quotedWord} }`),
+          `version: 1\nprogrammes:\n  - name: ${inQuotes}\n    include: [${inQuotes}]\n    request:\n      user_agent: ${inQuotes}\n      headers: { ${inQuotes}: ${inQuotes} }`,
         );
+        expect(scope.programmes[0]?.name, word).toBe(word);
+        // As an entry such a word is a host name of one label.
+        expect(scope.programmes[0]?.include, word).toEqual([{ kind: "host", host: word.toLowerCase() }]);
+        expect(scope.programmes[0]?.request.userAgent, word).toBe(word);
+        expect(Object.entries(scope.programmes[0]?.request.headers ?? {}), word).toEqual([[word, word]]);
+      }
+    }
+  });
+
+  test("a plain word needs no quotes", () => {
+    for (const word of PLAIN) {
+      const scope = parseScope(
+        `version: 1\nprogrammes:\n  - name: ${word}\n    include: ["example.com"]\n    request:\n      user_agent: ${word}\n      headers:\n        ${word}: ${word}`,
+      );
+      expect(scope.programmes[0]?.name, word).toBe(word);
+      expect(scope.programmes[0]?.request.userAgent, word).toBe(word);
+      expect(Object.entries(scope.programmes[0]?.request.headers ?? {}), word).toEqual([[word, word]]);
+    }
+    const scope = parseScope(
+      'version: 1\nprogrammes:\n  - name: example-programme\n    include: [example.com, api.example.org, localhost, a_b.example.com, xn--bcher-kva.example, Example.NET., "*.example.com"]\n    exclude: [status.example.com]\n    request:\n      headers: { X-Research: handle_01 }',
+    );
+    expect(scope.programmes[0]?.name).toBe("example-programme");
+    expect(scope.programmes[0]?.include).toEqual([
+      { kind: "host", host: "example.com" },
+      { kind: "host", host: "api.example.org" },
+      { kind: "host", host: "localhost" },
+      { kind: "host", host: "a_b.example.com" },
+      { kind: "host", host: "xn--bcher-kva.example" },
+      { kind: "host", host: "example.net" },
+      { kind: "wildcard", suffix: "example.com" },
+    ]);
+    expect(scope.programmes[0]?.request.headers).toEqual({ "X-Research": "handle_01" });
+    expect(scope.match("www.example.com")?.name).toBe("example-programme");
+    expect(scope.match("status.example.com")).toBeNull();
+  });
+
+  test("everything else is written in quotes", () => {
+    const told =
+      /^must be in quotes: ".*" is not a plain word\. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores\.$/;
+    for (const word of NEEDS_QUOTES) {
+      const places: Array<[file: string, place: string]> = [
+        [named(word), "programmes[0].name: "],
+        [base(`    include:\n      - ${word}`), "programmes[0].include[0]: "],
+        [withRequest(`user_agent: ${word}`), "programmes[0].request.user_agent: "],
+        [
+          withRequest(`headers:\n        X-Research: ${word}`),
+          'programmes[0].request.headers: the value of "X-Research" ',
+        ],
+      ];
+      for (const [file, place] of places) {
+        const found = problems(file);
+        expect(found, `${place}${word}`).toHaveLength(1);
+        expect(found[0]?.startsWith(place), `${place}${word}: ${found[0]}`).toBe(true);
+        expect(found[0]?.slice(place.length), `${place}${word}`).toMatch(told);
+        expect(found[0], `${place}${word}`).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+      }
+    }
+    expect(problems(named("a b"))).toEqual([`programmes[0].name: must be in quotes: "a b" ${notPlain}`]);
+    expect(entryYaml("192.0.2.1")).toEqual([`programmes[0].include[0]: must be in quotes: "192.0.2.1" ${notPlain}`]);
+    expect(entryYaml("2001:db8::1")).toEqual([
+      `programmes[0].include[0]: must be in quotes: "2001:db8::1" ${notPlain}`,
+    ]);
+    expect(entryYaml("192.0.2.0/28")).toEqual([
+      `programmes[0].include[0]: must be in quotes: "192.0.2.0/28" ${notPlain}`,
+    ]);
+    expect(entryYaml("1:2:3:4:5:6:7:8")).toEqual([
+      `programmes[0].include[0]: must be in quotes: "1:2:3:4:5:6:7:8" ${notPlain}`,
+    ]);
+    // A header name is a string too.
+    for (const word of ["7", "123", "1.5", "0x10", "2026-01-01", "_a", "-a", "X-Research!", "x@y", "é"]) {
+      expect(problems(withRequest(`headers:\n        ${word}: "v"`)), word).toEqual([
+        `programmes[0].request.headers: the header name "${word}" must be in quotes: "${word}" ${notPlain}`,
+      ]);
+    }
+  });
+
+  test("in quotes each of them is a string", () => {
+    // A user agent is printable ASCII and a name is anything that prints, so each word is tried where it may stand.
+    for (const word of NEEDS_QUOTES.filter((text) => /^[\x20-\x7e]+$/.test(text))) {
+      for (const inQuotes of [yq(word), `'${word.replaceAll("'", "''")}'`]) {
+        const scope = parseScope(withRequest(`user_agent: ${inQuotes}\n      headers: { "X-Research": ${inQuotes} }`));
         expect(scope.programmes[0]?.request.userAgent, word).toBe(word);
         expect(scope.programmes[0]?.request.headers, word).toEqual({ "X-Research": word });
       }
     }
-    // As an entry such a word is a string, and then a host name or not as the other rules say.
-    expect(entry("no")).toEqual([]);
-    expect(entry("true")).toEqual([]);
-    expect(entry("123")).toEqual([
-      'programmes[0].include[0]: "123" is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.',
-    ]);
-    // As a header name it is a token like any other.
-    expect(problems(withRequest('headers: { "yes": "v", "123": "v", "null": "v" }'))).toEqual([]);
-    expect(problems(withRequest("headers: { 'true': \"v\" }"))).toEqual([]);
-  });
-
-  test("a word that is a string to every reader needs no quotes", () => {
-    for (const word of PLAIN) {
-      expect(parseScope(named(word)).programmes[0]?.name, word).toBe(word);
-      expect(parseScope(withRequest(`user_agent: ${word}`)).programmes[0]?.request.userAgent, word).toBe(word);
+    for (const word of NEEDS_QUOTES.filter((text) => !/[\u{a0}\u{200b}]/u.test(text))) {
+      expect(parseScope(named(yq(word))).programmes[0]?.name, word).toBe(word);
     }
-    const scope = parseScope(
-      'version: 1\nprogrammes:\n  - name: example-programme\n    include: [example.com, api.example.org, 192.0.2.1, 192.0.2.0/28, 2001:db8::1, "2001:db8::/32", ::1]\n    exclude: [status.example.com]\n    request:\n      headers: { X-Research: handle_01 }',
-    );
-    expect(scope.programmes[0]?.name).toBe("example-programme");
-    expect(scope.programmes[0]?.include.map((pattern) => pattern.kind)).toEqual([
-      "host",
-      "host",
-      "ip",
-      "cidr",
-      "ip",
-      "cidr",
-      "ip",
+    for (const address of ["192.0.2.1", "192.0.2.0/28", "2001:db8::1", "::1", "1:2:3:4:5:6:7:8"]) {
+      expect(entryYaml(`"${address}"`), address).toEqual([]);
+      expect(entryYaml(`'${address}'`), address).toEqual([]);
+    }
+    // In quotes a number is a string of digits, and then a host name or not as rule 23 says.
+    expect(entryYaml('"123"')).toEqual([
+      'programmes[0].include[0]: "123" ends in a label of digits, as an IP address does, and is not one. An IPv4 address is four decimal numbers without leading zeros.',
     ]);
-    expect(scope.match("192.0.2.1")?.name).toBe("example-programme");
-    expect(scope.match("status.example.com")).toBeNull();
-    // An IPv6 address made of digits only is a number in base sixty to YAML 1.1, and needs its quotes.
-    expect(entryYaml("1:2:3:4:5:6:7:8")).toEqual([
-      'programmes[0].include[0]: must be a string, and "1:2:3:4:5:6:7:8" without quotes is a number to YAML. Put it in quotes.',
-    ]);
-    expect(entryYaml('"1:2:3:4:5:6:7:8"')).toEqual([]);
+    // As a header name such a word is a token or not, like any other.
+    expect(problems(withRequest('headers: { "123": "v", "_a": "v", "1.5": "v" }'))).toEqual([]);
   });
 
-  test("a %YAML line changes nothing about how a file is read", () => {
+  test("a string written as a block is refused", () => {
+    const block = 'is written as a block, after "|" or ">". Write it on one line, in quotes.';
+    for (const mark of ["|", ">", "|-", ">-", "|+", ">+", "|2", ">1-"]) {
+      expect(problems(named(`${mark}\n      a`)), mark).toEqual([`programmes[0].name: ${block}`]);
+      expect(problems(base(`    include:\n      - ${mark}\n        example.com`)), mark).toEqual([
+        `programmes[0].include[0]: ${block}`,
+      ]);
+      expect(problems(withRequest(`user_agent: ${mark}\n        tool`)), mark).toEqual([
+        `programmes[0].request.user_agent: ${block}`,
+      ]);
+      expect(problems(withRequest(`headers:\n        X-Research: ${mark}\n          handle`)), mark).toEqual([
+        `programmes[0].request.headers: the value of "X-Research" ${block}`,
+      ]);
+    }
+  });
+
+  test("a string is written on one line", () => {
+    const told = "runs over more than one line. Write it on one line.";
+    expect(problems(named('"a\n      b"'))).toEqual([`programmes[0].name: ${told}`]);
+    expect(problems(named("'a\n      b'"))).toEqual([`programmes[0].name: ${told}`]);
+    expect(problems(named('"a\n\n      b"'))).toEqual([`programmes[0].name: ${told}`]);
+    expect(problems(named('"a\\\n      b"'))).toEqual([`programmes[0].name: ${told}`]);
+    expect(problems(named('"\n      a"'))).toEqual([`programmes[0].name: ${told}`]);
+    expect(problems(base('    include: ["example.com", "www.\n      example.com"]'))).toEqual([
+      `programmes[0].include[1]: ${told}`,
+    ]);
+    expect(problems(withRequest('user_agent: "tool/1.0\n        (research)"'))).toEqual([
+      `programmes[0].request.user_agent: ${told}`,
+    ]);
+    expect(problems(withRequest('headers: { "X-Research": "a\n        b" }'))).toEqual([
+      `programmes[0].request.headers: the value of "X-Research" ${told}`,
+    ]);
+    // Without quotes, a word that goes on on the next line is two words.
+    expect(problems(named("a\n      b"))).toEqual([`programmes[0].name: must be in quotes: "a b" ${notPlain}`]);
+    // A line break written as an escape is a character of the value, which stands on one line.
+    expect(problems(named('"a\\nb"'))).toEqual([
+      'programmes[0].name: has a character in it that does not print ("\\n"). A name has 1 to 100 printable characters.',
+    ]);
+    // A list or a mapping takes as many lines as it likes, and a comment may follow a string.
+    expect(
+      problems(
+        'version: 1\nprogrammes:\n  - name: "a" # the first\n    include: [\n      "example.com", # one\n      "example.org"\n    ]\n    request: {\n      user_agent: "tool/1.0"\n    }',
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("a %YAML line", () => {
+  test("it changes nothing about how a file is read", () => {
     // Every value is read as it is written, so the version of YAML a file names makes no difference.
     const file = withRequest(
       'rate_limit: { requests_per_second: 0.5, concurrency: 4 }\n      headers: { "X-Research": "yes" }',
@@ -1183,38 +1712,14 @@ describe("words without quotes, rule 19", () => {
     ]);
     expect(problems(`%YAML\n---\n${file}`)[0]).toMatch(/^The file is not valid YAML: %YAML directive/);
     expect(problems(`%YAML one\n---\n${file}`)[0]).toMatch(/^The file is not valid YAML: Unsupported YAML version/);
-    // Lines that only look like one, inside a value of the document, are part of that value.
-    expect(problems('{version: 1, programmes: [{name: "a\n%YAML b\n%YAML c", include: [example.com]}]}')).toEqual([]);
+    // Lines that only look like one, inside a value of the document, are part of that value. Such a value is
+    // refused for running over several lines (rule 19), and for nothing else.
+    expect(problems('{version: 1, programmes: [{name: "a\n%YAML b\n%YAML c", include: [example.com]}]}')).toEqual([
+      "programmes[0].name: runs over more than one line. Write it on one line.",
+    ]);
     expect(problems(`%YAML 1.2\n---\n${withRequest('user_agent: "a\n        %YAML 1.1\n        %YAML 1.1"')}`)).toEqual(
-      [],
+      ["programmes[0].request.user_agent: runs over more than one line. Write it on one line."],
     );
-  });
-});
-
-describe("hosts, rule 15", () => {
-  test("an IPv4-mapped IPv6 address is matched as its IPv4 address", () => {
-    const scope = parseScope(
-      [
-        "version: 1",
-        "programmes:",
-        "  - name: mapped",
-        '    include: ["192.0.2.1", "198.51.100.0/28", "2001:db8::/32", "::/96"]',
-        '    exclude: ["198.51.100.5"]',
-      ].join("\n"),
-    );
-    expect(scope.match("192.0.2.1")?.name).toBe("mapped");
-    expect(scope.match("::ffff:192.0.2.1")?.name).toBe("mapped");
-    expect(scope.match("[::ffff:c000:201]:8443")?.name).toBe("mapped");
-    expect(scope.match("::ffff:198.51.100.4")?.name).toBe("mapped");
-    expect(scope.match("198.51.100.5")).toBeNull();
-    expect(scope.match("::ffff:198.51.100.5")).toBeNull();
-    expect(scope.match("::ffff:203.0.113.5")).toBeNull();
-    expect(scope.matchUrl(new URL("https://[::ffff:192.0.2.1]/a.js"))?.name).toBe("mapped");
-    // The mapped form of an address is that address and no IPv6 address: an IPv6 range does not hold it.
-    const wide = parseScope(base('    include: ["::/0"]'));
-    expect(wide.match("2001:db8::1")?.name).toBe("a");
-    expect(wide.match("192.0.2.1")).toBeNull();
-    expect(wide.match("::ffff:192.0.2.1")).toBeNull();
   });
 });
 
@@ -1245,17 +1750,17 @@ describe("what the reader says", () => {
       'programmes[0].include[3]: "a.*.example.com" uses "*" in a place that is not allowed. The wildcard must be the whole leftmost label, as in "*.example.com".',
       'programmes[0].include[4]: "192.0.2.1/28" is not a valid range: the address has bits set beyond the prefix length.',
       'programmes[0].include[5]: "::ffff:192.0.2.1" is an IPv4-mapped IPv6 address. Write the IPv4 address, 192.0.2.1.',
-      'programmes[0].include[6]: must be a string, and "yes" without quotes is a truth value to YAML. Put it in quotes.',
-      'programmes[0].request.user_agent: must be a string, and "7" without quotes is a number to YAML. Put it in quotes.',
+      'programmes[0].include[6]: must be in quotes: "yes" is a word that YAML may read as something other than a string.',
+      'programmes[0].request.user_agent: must be in quotes: "7" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
       'programmes[0].request.headers: "X-Forwarded-For" is refused because it spoofs the origin or identity of a request.',
       'programmes[0].request.headers: "Host" is refused because the HTTP client owns it, or it changes how the connection behaves.',
       'programmes[0].request.headers: "Bad Name" is not a valid header name.',
-      'programmes[0].request.headers: the value of "X-Count" must be a string, and "3" without quotes is a number to YAML. Put it in quotes.',
+      'programmes[0].request.headers: the value of "X-Count" must be in quotes: "3" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
       'programmes[0].request.headers: the value of "X-Note" begins or ends with a space or a tab. It is one line of printable ASCII characters, with tabs allowed inside.',
       'programmes[0].request.headers: "x-note" and "X-Note" are the same header. Names differ in more than case.',
       'programmes[0].request.rate_limit: unknown key "burst". Allowed: requests_per_second, concurrency.',
-      "programmes[0].request.rate_limit.requests_per_second: must be a positive number in plain digits without quotes, such as 2 or 0.5.",
-      "programmes[0].request.rate_limit.concurrency: must be a positive whole number in plain digits without quotes, such as 4.",
+      "programmes[0].request.rate_limit.requests_per_second: must be a number above 0 and up to 1000, in plain digits without quotes, with at most three digits after the point, such as 2 or 0.5.",
+      "programmes[0].request.rate_limit.concurrency: must be a whole number from 1 to 1000, in plain digits without quotes, such as 4.",
     ]);
   });
 
@@ -1282,16 +1787,18 @@ describe("what the reader says", () => {
   });
 
   test("a message never carries a character that a terminal would act on", () => {
+    // A file may not hold such a character as it is (rule 25). Written as an escape in double quotes it still
+    // arrives in a key or a value, and from there in a message.
     const escape = "\x1b[31m";
     const found = problems(
       [
         "version: 1",
-        `"top${escape}": 1`,
+        `${yq(`top${escape}`)}: 1`,
         "programmes:",
-        `  - name: "a${escape}"`,
-        `    include: ["example.com${escape}"]`,
+        `  - name: ${yq(`a${escape}`)}`,
+        `    include: [${yq(`example.com${escape}`)}]`,
         "    request:",
-        `      headers: { "X${escape}": "v", "X-Note": "v${escape}" }`,
+        `      headers: { ${yq(`X${escape}`)}: "v", "X-Note": ${yq(`v${escape}`)} }`,
       ].join("\n"),
     );
     expect(found).toEqual([
@@ -1303,17 +1810,25 @@ describe("what the reader says", () => {
     ]);
     // Characters that do not show are written out too, every one of them, wherever they stand.
     const hidden = problems(
-      base('    include: ["exa\u{fe0f}mple.com:80", "a\u{200b}b\u{200b}c.example.com:1", "example.com\u{2028}"]'),
+      base(
+        `    include: ["exa\u{fe0f}mple.com:80", "a\u{200b}b\u{200b}c.example.com:1", ${yq("example.com\u{2028}")}, ${yq("example.com\x85")}]`,
+      ),
     );
     expect(hidden).toEqual([
-      'programmes[0].include[0]: "exa\\u{fe0f}mple.com:80" has a port, or is not a valid IPv6 address. Entries are bare hosts, wildcards, IP addresses or ranges.',
-      'programmes[0].include[1]: "a\\u{200b}b\\u{200b}c.example.com:1" has a port, or is not a valid IPv6 address. Entries are bare hosts, wildcards, IP addresses or ranges.',
+      'programmes[0].include[0]: "exa\\u{fe0f}mple.com:80" is not ASCII. For a name with other letters, write its "xn--" form.',
+      'programmes[0].include[1]: "a\\u{200b}b\\u{200b}c.example.com:1" is not ASCII. For a name with other letters, write its "xn--" form.',
       'programmes[0].include[2]: "example.com\\u{2028}" contains white space. Entries are bare hosts, wildcards, IP addresses or ranges.',
+      'programmes[0].include[3]: "example.com\\u{85}" has a control character in it. Entries are bare hosts, wildcards, IP addresses or ranges.',
+    ]);
+    // The same for the one problem of a file that does hold such a character.
+    const raw = problems(`version: 1 # ${escape}`);
+    expect(raw).toEqual([
+      "The file has the character U+001B in it, at line 1. Besides tabs and line ends, a scope file holds no control character and no line or paragraph separator, in comments either.",
     ]);
     // Whatever else ends up in a problem is treated the same way.
     const error = new ScopeError(["a\x1bb", "soft\xadhyphen", "bell\x07", "delete\x7f"]);
     expect(error.problems).toEqual(["a\\u{1b}b", "soft\\u{ad}hyphen", "bell\\u{7}", "delete\\u{7f}"]);
-    expect([...found, ...hidden, ...error.problems].join(" ")).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    expect([...found, ...hidden, ...raw, ...error.problems].join(" ")).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
   });
 
   test("a long value is cut where it is quoted, and a long list of problems after its first hundred", () => {
@@ -1325,7 +1840,7 @@ describe("what the reader says", () => {
     const unseen = entry(`${"\u{200b}".repeat(150)}example.com:80`);
     expect(unseen).toHaveLength(1);
     expect(unseen[0]?.length).toBeLessThan(400);
-    expect(unseen[0]).toMatch(/\(cut; 164 characters in all\) has a port, or is not a valid IPv6 address\./);
+    expect(unseen[0]).toMatch(/\(cut; 164 characters in all\) is not ASCII\. /);
 
     const wrong = problems(
       base(`    include: [${Array.from({ length: 250 }, (_, i) => `"h${i}.example.com:8443"`).join(", ")}]`),
@@ -1368,6 +1883,29 @@ describe("what the reader says", () => {
       ).toContain(found[0]);
     }
     expect(problems(nested(200_000))).toEqual(["The file is nested too deeply to be read."]);
+  });
+});
+
+describe("the examples in the documentation", () => {
+  test("the scope file in the README and the one in the reference load, and mean what the text says", () => {
+    for (const file of ["../../../README.md", "../../../docs/scope-file.md"]) {
+      const text = readFileSync(new URL(file, import.meta.url), "utf8");
+      const examples = [...text.matchAll(/```yaml\n([\s\S]*?)```/g)].map((match) => match[1] ?? "");
+      expect(examples, file).toHaveLength(1);
+      const scope = parseScope(examples[0] ?? "");
+      expect(scope.programmes.map((programme) => programme.name)).toEqual(["example-programme"]);
+      expect(scope.programmes[0]?.request).toEqual({
+        userAgent: "name/1.0 (+contact)",
+        headers: { "X-Research": "handle" },
+        requestsPerSecond: 2,
+        concurrency: 4,
+      });
+      expect(scope.match("example.com")?.name, file).toBe("example-programme");
+      expect(scope.match("a.b.example.com")?.name, file).toBe("example-programme");
+      expect(scope.match("192.0.2.7")?.name, file).toBe("example-programme");
+      expect(scope.match("status.example.com"), file).toBeNull();
+      expect(scope.match("192.0.2.16"), file).toBeNull();
+    }
   });
 });
 
@@ -1414,11 +1952,44 @@ describe("address parsing", () => {
     expect(parseCidr("2001:db8::/129").ok).toBe(false);
   });
 
-  test("canonical hosts", () => {
+  test("hosts as they are written", () => {
     expect(canonicalHost("EXAMPLE.com:443")).toEqual({ kind: "name", name: "example.com" });
-    expect(canonicalHost("")).toBeNull();
-    expect(canonicalHost("   ")).toBeNull();
-    expect(canonicalHost("a..b")).toBeNull();
-    expect(canonicalHost("%65xample.com")).toBeNull();
+    expect(canonicalHost("example.com.")).toEqual({ kind: "name", name: "example.com" });
+    expect(canonicalHost("xn--Bcher-kva.example")).toEqual({ kind: "name", name: "xn--bcher-kva.example" });
+    expect(canonicalHost("192.0.2.1:8080")).toEqual({ kind: "ip", address: { version: 4, value: 0xc0000201n } });
+    expect(canonicalHost("192.0.2.1.")).toEqual({ kind: "ip", address: { version: 4, value: 0xc0000201n } });
+    expect(canonicalHost("[2001:db8::1]:443")).toEqual({
+      kind: "ip",
+      address: { version: 6, value: (0x20010db8n << 96n) | 1n },
+    });
+    expect(canonicalHost("2001:DB8::1")).toEqual({
+      kind: "ip",
+      address: { version: 6, value: (0x20010db8n << 96n) | 1n },
+    });
+    expect(canonicalHost("[::ffff:192.0.2.1]")).toEqual({ kind: "ip", address: { version: 4, value: 0xc0000201n } });
+    for (const host of ["", "   ", "a..b", "%65xample.com", " example.com", "example.com ", "3221225985", "0x7f.1"]) {
+      expect(canonicalHost(host), JSON.stringify(host)).toBeNull();
+    }
+    for (const host of [
+      "192.0.2.01",
+      "192.0.2.1..",
+      "192.0.2.01.",
+      "[192.0.2.1]",
+      "[example.com]",
+      "b\u{fc}cher.example",
+      "::ffff:192.0.2.1:80",
+    ]) {
+      expect(canonicalHost(host), JSON.stringify(host)).toBeNull();
+    }
+    // The host of a parsed URL comes without a port, and with brackets around an IPv6 address.
+    expect(canonicalHostname("example.com")).toEqual({ kind: "name", name: "example.com" });
+    expect(canonicalHostname("192.0.2.1")).toEqual({ kind: "ip", address: { version: 4, value: 0xc0000201n } });
+    expect(canonicalHostname("[2001:db8::1]")).toEqual({
+      kind: "ip",
+      address: { version: 6, value: (0x20010db8n << 96n) | 1n },
+    });
+    expect(canonicalHostname("example.com:80")).toBeNull();
+    expect(canonicalHostname("[2001:db8::1")).toBeNull();
+    expect(canonicalHostname("")).toBeNull();
   });
 });

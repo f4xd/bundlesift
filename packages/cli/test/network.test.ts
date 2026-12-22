@@ -233,6 +233,35 @@ describe("a run that uses the network", () => {
     expect(maps[0]?.map?.sourcesWithContent).toBe(3);
   });
 
+  test("a map whose address writes a host in another notation is not loaded", async () => {
+    // 192.0.2.1 is in scope. A reference that writes it as one number or in hexadecimal is seen, not touched.
+    const net = new FakeNetwork()
+      .on("https://www.example.com/n.js", "a();\n//# sourceMappingURL=https://3221225985/maps/n.js.map")
+      .on("https://www.example.com/x.js", () => script("b();", { SourceMap: "//0xc0.0.2.1/maps/x.js.map" }))
+      .on("https://www.example.com/p.js", "c();\n//# sourceMappingURL=https://192.0.2.1/maps/p.js.map")
+      .on("https://192.0.2.1/maps/n.js.map", () => new Response(MAP))
+      .on("https://192.0.2.1/maps/x.js.map", () => new Response(MAP))
+      .on("https://192.0.2.1/maps/p.js.map", () => new Response(MAP));
+    const urls = ["n", "x", "p"].map((name) => `https://www.example.com/${name}.js`);
+    const run = await cli(["--scope", "scope.yaml", ...urls, "-q"], { network: net, files: { "scope.yaml": SCOPE } });
+    expect(run.code).toBe(0);
+    expect(net.urls.filter((url) => url.endsWith(".map"))).toEqual(["https://192.0.2.1/maps/p.js.map"]);
+    expect(report(run.stdout).network?.seenNotTouched).toEqual([
+      {
+        url: "https://0xc0.0.2.1/maps/x.js.map",
+        host: "0xc0.0.2.1",
+        via: "source-map",
+        from: "https://www.example.com/x.js",
+      },
+      {
+        url: "https://3221225985/maps/n.js.map",
+        host: "3221225985",
+        via: "source-map",
+        from: "https://www.example.com/n.js",
+      },
+    ]);
+  });
+
   test("a rate-limited host is backed off from and the run says so", async () => {
     const clock = new FakeClock();
     const net = new FakeNetwork(clock)

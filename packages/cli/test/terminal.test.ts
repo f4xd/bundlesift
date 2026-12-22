@@ -107,6 +107,7 @@ describe("reports and messages on the command line", () => {
     expect(usage.code).toBe(2);
     expect(unseenIn(usage.stderr, ["\n", "\t"])).toEqual([]);
 
+    // In a scope file such a character is refused as it is (rule 25), and named by its number.
     const scope = await cli(["app.js", "--scope", "scope.yaml"], {
       files: {
         "app.js": "a();",
@@ -114,15 +115,27 @@ describe("reports and messages on the command line", () => {
       },
     });
     expect(scope.code).toBe(3);
-    expect(scope.stderr).toContain("has a control character in it");
+    expect(scope.stderr).toContain("The file has the character U+001B in it, at line 4.");
     expect(unseenIn(scope.stderr, ["\n", "\t"])).toEqual([]);
+
+    // Written as an escape it arrives in the entry, and the message shows it written out.
+    const escaped = await cli(["app.js", "--scope", "scope.yaml"], {
+      files: {
+        "app.js": "a();",
+        "scope.yaml": 'version: 1\nprogrammes:\n  - name: a\n    include: ["exa\\x1b[31mmple.com"]\n',
+      },
+    });
+    expect(escaped.code).toBe(3);
+    expect(escaped.stderr).toContain('"exa\\u001b[31mmple.com" has a control character in it');
+    expect(unseenIn(escaped.stderr, ["\n", "\t"])).toEqual([]);
   });
 
   test("a programme name with a control character is refused, and the message shows it written out", async () => {
-    const name = "red\x1b[31mname\x9b31m\x7f";
+    // The characters are written as escapes, as a scope file must write them (rule 25), and arrive in the name.
+    const name = '"red\\x1b[31mname\\x9b31m\\x7f"';
     const network = new FakeNetwork().on("https://www.example.com/app.js", () => script('fetch("/api/x");'));
     const files = {
-      "scope.yaml": `version: 1\nprogrammes:\n  - name: ${JSON.stringify(name)}\n    include: ["www.example.com"]\n`,
+      "scope.yaml": `version: 1\nprogrammes:\n  - name: ${name}\n    include: ["www.example.com"]\n`,
     };
     const run = await cli(["--scope", "scope.yaml", "https://www.example.com/app.js"], { network, files });
     expect(run.code).toBe(3);

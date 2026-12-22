@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { expect, test } from "vitest";
-import { isAlias, isNode, parse, parseDocument, visit } from "yaml";
+import { isAlias, isNode, isScalar, parse, parseDocument, visit } from "yaml";
 import { parseScope, ScopeError, type Scope } from "../src/scope/scope.ts";
 
 /**
@@ -9,10 +9,11 @@ import { parseScope, ScopeError, type Scope } from "../src/scope/scope.ts";
  * few random changes each. Whatever the text, the answer is a scope or a
  * list of problems. When a text loads, the rules of the reference are checked
  * on it a second time, by a plain reading that shares no code with the
- * reader: the file is read twice with the types of YAML, once as YAML 1.1
- * and once as YAML 1.2, and the two readings must agree with each other,
- * with the rules and with the scope. The changes come from a generator with
- * a fixed seed, so every run sees the same texts.
+ * reader: every value is looked at as it is written, and the file is read
+ * twice with the types of YAML, once as YAML 1.1 and once as YAML 1.2. The
+ * two readings must agree with each other, with the rules and with the scope.
+ * The changes come from a generator with a fixed seed, so every run sees the
+ * same texts.
  */
 const cases = JSON.parse(readFileSync(new URL("./fixtures/scope-cases.json", import.meta.url), "utf8")) as {
   scope: string;
@@ -24,7 +25,7 @@ const EVERY_PART = [
   "version: 1",
   "programmes:",
   "  - name: first",
-  '    include: ["example.com", "*.example.com", "192.0.2.0/28", "2001:db8::/32", "::ffff:198.51.100.7"]',
+  '    include: ["example.com", "*.example.com", "192.0.2.0/28", "2001:db8::/32", "2001:db8::7", "xn--bcher-kva.example"]',
   '    exclude: ["status.example.com", "192.0.2.5"]',
   "    request:",
   '      user_agent: "name/1.0 (+contact)"',
@@ -38,6 +39,7 @@ const EVERY_PART = [
 const PIECES = [
   ...[":", " ", "\n", "  ", "- ", "[", "]", "{", "}", ",", '"', "'", "#", "*", "~", "|", ">", "?", "\t", "\r\n", "\0"],
   ...["&a ", "*a", "&a [*a]", "!!str ", "!!set ", "!x ", "<<", "---\n", "%YAML 1.1\n---\n", "\u{feff}", "\u{e9}"],
+  ...["\x01", "\x7f", "\x85", "\u{2028}", "\u{2029}", "\u{a0}", "| ", "> ", "|-\n", "000", "999", ".", "\r", "\r"],
   ...["version", "programmes", "name", "include", "exclude", "request", "user_agent", "headers", "rate_limit"],
   ...["requests_per_second", "concurrency", "1", "0", "-1", "2.5", "true", "null", ".inf", "Host", "X-A", "__proto__"],
   ...["example.com", "*.example.com", "192.0.2.0/28", "::ffff:192.0.2.1", "2001:db8::/32"],
@@ -52,12 +54,16 @@ const VALUES = [
   ...["example.net/app", "a.*.example.net", "*", "*example.net", "[2001:db8::1]", "example.net\\0", "", "0x7f.1"],
   ...["-bad-.example.net", "192.0.2.0/255.255.255.0", "*.192.0.2.1", "caf\\xE9", "a\\nb", " a", "a ", "x\\x07"],
   ...["X-Real-IP", "Connection", "Transfer-Encoding", "Via", "Keep-Alive", "TE", "x-research", "x forwarded", "7"],
+  ...["xn--bcher-kva.example", "xn--a.example", "b\u{fc}cher.example", "\u{ff10}.example.net", "0x7f", "0x7f.example"],
+  ...["example.123", "a-.example.net", "3221225985", "192.0.2.01", "yes", "No", "1000", "0.001", "a\\x85b", "a\\Lb"],
 ];
 
 /** Whole values put in the place of a number or of a word without quotes. */
 const SCALARS = [
   ...["1", "2", "4", "0", "-1", "0.5", "2.5", "4.0", "1.0", "010", "1e1", "+2", "0x4", "1_0", "1:30", ".inf"],
   ...["true", "yes", "no", "on", "null", "~", "2026-01-01", '"2"', '"a"', "[1]", "{}", "a", "word", "example.org", ""],
+  ...["1000", "1001", "999.999", "1000.000", "1000.001", "0.001", "0.0001", "0.000", "99999999999999999999", "9999"],
+  ...["Yes", "NO", "True", "Null", "y", "N", "a b", "a.b-c_d", "e1", "_a", "192.0.2.1", "xn--bcher-kva.example"],
 ];
 
 const KEYS = ["version", "programmes", "name", "include", "exclude", "request", "user_agent", "headers", "rate_limit"];
@@ -116,10 +122,46 @@ function addressNumber(text: string, family: number): bigint | null {
   }
 }
 
-/** Rules 2, 9, 10 and 18 for one include or exclude entry, read literally. */
+const LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const DIGITS = "0123456789";
+const madeOf = (text: string, allowed: string): boolean => [...text].every((character) => allowed.includes(character));
+
+/** Rule 19: a word that may stand without quotes. */
+function isPlainWord(word: string): boolean {
+  if (["y", "n", "yes", "no", "on", "off", "true", "false", "null"].includes(word.toLowerCase())) return false;
+  return word.length > 0 && madeOf(word.slice(0, 1), LETTERS) && madeOf(word, `${LETTERS}${DIGITS}.-_`);
+}
+
+/** Rule 20: up to four digits without a leading zero, and for a rate up to three more after a point; above 0, at most 1000. */
+function isNumber(text: string, fraction: boolean): boolean {
+  const parts = text.split(".");
+  const [whole = "", after = ""] = parts;
+  if (parts.length > (fraction ? 2 : 1)) return false;
+  if (whole.length < 1 || whole.length > 4 || !madeOf(whole, DIGITS)) return false;
+  if (whole.length > 1 && whole.startsWith("0")) return false;
+  if (parts.length === 2 && (after.length < 1 || after.length > 3 || !madeOf(after, DIGITS))) return false;
+  return Number(text) > 0 && Number(text) <= 1000;
+}
+
+/** Rule 23: a host name, with or without its trailing dot. */
+function hostNameProblems(text: string): string[] {
+  const name = text.endsWith(".") ? text.slice(0, -1) : text;
+  if (name.length < 1 || name.length > 253) return ["a host name is not 1 to 253 characters long"];
+  const labels = name.split(".");
+  for (const label of labels) {
+    if (label.length < 1 || label.length > 63) return ["a label is not 1 to 63 characters long"];
+    if (!madeOf(label, `${LETTERS}${DIGITS}-_`)) return ["a label has a character that a host name cannot have"];
+    if (label.startsWith("-") || label.endsWith("-")) return ["a label begins or ends with a hyphen"];
+  }
+  if (madeOf(labels.at(-1) ?? "", DIGITS)) return ["the last label of a host name is all digits"];
+  return [];
+}
+
+/** Rules 2, 9, 10, 18 and 23 for one include or exclude entry, read literally. */
 function entryProblems(entry: unknown): string[] {
   if (typeof entry !== "string") return ["an entry is not a string"];
   if (entry === "" || /\s/.test(entry) || /\p{Cc}/u.test(entry)) return ["an entry is empty or has white space"];
+  if ([...entry].some((character) => character < "!" || character > "~")) return ["an entry is not ASCII"];
   if (entry.includes("://")) return ["an entry has a scheme"];
   if (entry.includes("@")) return ["an entry has credentials"];
   if (entry.includes("[") || entry.includes("]")) return ["an entry has brackets"];
@@ -142,7 +184,7 @@ function entryProblems(entry: unknown): string[] {
   const name = entry.startsWith("*.") ? entry.slice(2) : entry;
   if (name.includes("*")) return ["a wildcard is in the wrong place"];
   if (isIP(name) !== 0) return ["a wildcard stands in front of an address"];
-  return [];
+  return hostNameProblems(name);
 }
 
 /** Rule 22: what Python strips from the ends of a string, and what it calls printable. */
@@ -213,14 +255,14 @@ function literalProblems(data: unknown): string[] {
       onlyKeys(limit, ["requests_per_second", "concurrency"]);
       const rate = limit["requests_per_second"];
       const concurrency = limit["concurrency"];
-      if ("requests_per_second" in limit && !(typeof rate === "number" && Number.isFinite(rate) && rate > 0)) {
-        found.push("the rate is not a positive number");
+      if ("requests_per_second" in limit && !(typeof rate === "number" && rate > 0 && rate <= 1000)) {
+        found.push("the rate is not a number above 0 and up to 1000");
       }
       if (
         "concurrency" in limit &&
-        !(typeof concurrency === "number" && Number.isInteger(concurrency) && concurrency > 0)
+        !(typeof concurrency === "number" && Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 1000)
       ) {
-        found.push("the concurrency is not a positive whole number");
+        found.push("the concurrency is not a whole number from 1 to 1000");
       }
     }
   }
@@ -228,32 +270,61 @@ function literalProblems(data: unknown): string[] {
 }
 
 /**
- * Words that the YAML library takes for numbers or dates in its YAML 1.1
- * mode although YAML 1.1 itself, and other readers of it, take them for
- * strings: "e1", "0:30", "2026-1-1", a lone dot. The reader goes by YAML.
+ * The one kind of plain word that the YAML library takes for a number in its
+ * YAML 1.1 mode although YAML 1.1 itself, and other readers of it, take it
+ * for a string: "e1", "E-5". The rule goes by YAML.
  */
-const ONLY_THIS_LIBRARY = [
-  /^[-+]?(?:[0-9][0-9_]*)?(?:\.[0-9_]*)?[eE][-+]?[0-9]+$/,
-  /^[-+]?\.[0-9_]*$/,
-  /^[-+]?0[0-9_]*(?::[0-5]?[0-9])+$/,
-  /^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$/,
-  /^[-+]?0[0-9_]+$/,
-];
+const ONLY_THIS_LIBRARY = /^[eE]-?[0-9]+$/;
 
-function checkLoaded(scope: Scope, text: string): void {
+function checkLoaded(scope: Scope, given: string): void {
+  // In YAML a carriage return ends a line by itself too. The library that does the second reading knows it
+  // only in front of a line feed, so the text is given to it with line feeds.
+  const text = given.replace(/\r(?!\n)/g, "\n");
+  // Rule 25: no control character but tab and line ends, and no line or paragraph separator.
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    const control = (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f);
+    expect(control || code === 0x2028 || code === 0x2029, text).toBe(false);
+  }
+
   // Rule 21: nothing of YAML that the format does not use.
+  // Rules 19 and 20: what stands without quotes is a plain word or a number in plain digits, nothing is
+  // written as a block, and what stands in quotes stands on one line.
   let extras = 0;
-  visit(parseDocument(text), (_index, node) => {
+  const notPlain: string[] = [];
+  const document = parseDocument(text);
+  visit(document, (_index, node) => {
     if (isAlias(node) || (isNode(node) && (node.anchor !== undefined || node.tag !== undefined))) extras++;
+    if (!isScalar(node)) return;
+    const [start = 0, end = 0] = node.range ?? [];
+    const source = typeof node.source === "string" ? node.source : "";
+    if (node.type === "PLAIN") {
+      if (!isPlainWord(source) && !isNumber(source, true)) notPlain.push(source);
+    } else if (node.type !== "QUOTE_DOUBLE" && node.type !== "QUOTE_SINGLE") {
+      notPlain.push(`a block: ${source}`);
+    } else if (/[\r\n]/.test(text.slice(start, end))) {
+      notPlain.push(`over several lines: ${source}`);
+    }
   });
   expect(extras, text).toBe(0);
+  expect(notPlain, text).toEqual([]);
+  // Rule 20, on the numbers as they are written.
+  visit(document, {
+    Pair(_index, pair) {
+      const key = isScalar(pair.key) ? pair.key.source : undefined;
+      const value = isScalar(pair.value) && pair.value.type === "PLAIN" ? pair.value.source : undefined;
+      if (key === "version") expect(value, text).toBe("1");
+      if (key === "requests_per_second") expect(value !== undefined && isNumber(value, true), text).toBe(true);
+      if (key === "concurrency") expect(value !== undefined && isNumber(value, false), text).toBe(true);
+    },
+  });
 
-  // Rules 19 and 20: read with the types of YAML 1.2 and of YAML 1.1, the file is the same file.
+  // Read with the types of YAML 1.2 and of YAML 1.1, the file is the same file.
   const data: unknown = parse(text, { version: "1.2" });
   const older: unknown = parse(text, { version: "1.1", merge: false });
   expect(literalProblems(data), text).toEqual([]);
   const same = (now: unknown, then: unknown): boolean => {
-    if (typeof now === "string" && typeof then !== "string") return ONLY_THIS_LIBRARY.some((form) => form.test(now));
+    if (typeof now === "string" && typeof then !== "string") return ONLY_THIS_LIBRARY.test(now);
     if (Array.isArray(now))
       return Array.isArray(then) && now.length === then.length && now.every((item, i) => same(item, then[i]));
     if (isRecord(now)) {
@@ -288,11 +359,28 @@ function checkLoaded(scope: Scope, text: string): void {
         expect(scope.match(entry)?.name, `${entry} in ${text}`).not.toBe(programme.name);
       }
     }
+    // Rules 1, 2 and 24: where nothing is excluded, a name that is included is in scope as it is written,
+    // in capitals and with a trailing dot too, and so is a name below a wildcard.
+    if (exclude.length > 0) return;
+    for (const entry of include) {
+      if (typeof entry !== "string" || entry.includes("/") || isIP(entry) !== 0) continue;
+      const name = entry.startsWith("*.") ? `below.${entry.slice(2)}` : entry;
+      const dotted = name.endsWith(".") ? name : `${name}.`;
+      // A name of 253 characters has no room for a label in front of it.
+      if (dotted.length > 254) continue;
+      for (const host of [name, name.toUpperCase(), dotted, `${name}:8443`]) {
+        expect(scope.match(host), `${host} in ${text}`).not.toBeNull();
+      }
+    }
   });
 
-  // Something that is not a host is never in scope.
-  for (const host of ["", " ", "a b", "http://example.com/", "example.com/x", "user@example.com", "example.com\0"]) {
-    expect(scope.match(host), text).toBeNull();
+  // Something that is not a host is never in scope, and neither is a host that is not written plainly (rule 24).
+  for (const host of [
+    ...["", " ", "a b", "http://example.com/", "example.com/x", "user@example.com", "example.com\0"],
+    ...[" example.com", "example.com ", "example.com\n", "\texample.org", "b\u{fc}cher.example", "ex\u{e4}mple.com"],
+    ...["3221225985", "0xc0.0.2.1", "192.0.2.01", "192.0.513", "0300.0.2.1", "127.1", "010.0.0.1", "1.2.3"],
+  ]) {
+    expect(scope.match(host), `${JSON.stringify(host)} in ${text}`).toBeNull();
   }
 }
 
@@ -301,7 +389,7 @@ test("any text is answered with a scope or with a list of problems, and what loa
   const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)] as T;
   const valid = [cases.scope, EVERY_PART, ...cases.valid_files.map((entry) => entry.scope)];
   // Mostly files that load, so that a change has a fair chance of leaving one that still does.
-  const seeds = [...valid, ...valid, ...valid, ...cases.invalid_files.map((entry) => entry.scope)];
+  const seeds = [...Array.from({ length: 6 }, () => valid).flat(), ...cases.invalid_files.map((entry) => entry.scope)];
 
   /** One change: a whole value or key swapped for another, or a few characters put in, taken out or repeated. */
   const change = (text: string): string => {
@@ -335,6 +423,9 @@ test("any text is answered with a scope or with a list of problems, and what loa
     const from = Math.floor(next() * text.length);
     return text.slice(0, at) + text.slice(from, from + 1 + Math.floor(next() * 30)) + text.slice(at);
   };
+
+  // The files that are valid as they stand pass the second reading too.
+  for (const text of valid) checkLoaded(parseScope(text), text);
 
   let loaded = 0;
   let refused = 0;

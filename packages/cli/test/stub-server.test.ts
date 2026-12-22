@@ -65,6 +65,10 @@ beforeAll(async () => {
         return { status: 302, headers: { location: "/app.js" } };
       case "/leaves":
         return { status: 302, headers: { location: `http://localhost:${outOfScope.port}/evil.js` } };
+      case "/as-number":
+        return { status: 302, headers: { location: `http://2130706433:${stub.port}/app.js` } };
+      case "/as-hex":
+        return { status: 302, headers: { location: `//0x7f.0.0.1:${stub.port}/app.js` } };
       case "/busy":
         return stub.requests.filter((entry) => entry.url === "/busy").length === 1
           ? { status: 429, headers: { "retry-after": "1" } }
@@ -146,6 +150,48 @@ describe("against a local stub server, with real requests", () => {
     expect(report.files[0]?.duplicates).toHaveLength(1);
     expect(report.findings.endpoints.map((endpoint) => endpoint.path)).toEqual(["/api/served"]);
     expect(report.findings.sourceMaps[0]?.map?.sourcesWithContent).toBe(1);
+  });
+
+  test("this machine in another notation is not requested, though a request would reach it", async () => {
+    // 2130706433, 0x7f.0.0.1, 127.1 and 127.0.0.01 are 127.0.0.1 to the request function, and 127.0.0.1 is in
+    // scope. A host is checked as it is written (rule 24), so each is seen and not touched.
+    const before = inScope.requests.length;
+    const port = inScope.port;
+    const base = `http://127.0.0.1:${port}`;
+    const odd = ["2130706433", "0x7f.0.0.1", "127.1", "127.0.0.01"];
+    const urls = [...odd.map((host) => `http://${host}:${port}/app.js`), `${base}/as-number`, `${base}/as-hex`];
+    const run = await cli(["--scope", "scope.yaml", ...urls, "-q"], {
+      fetch: globalThis.fetch,
+      files: { "scope.yaml": SCOPE },
+    });
+    const report = JSON.parse(run.stdout) as Report;
+    expect(report.network?.downloaded).toEqual([]);
+    expect(report.network?.failed).toEqual([]);
+    expect(
+      report.network?.seenNotTouched.map((item) => [item.via, item.url, item.host, item.from].join(" ")).sort(),
+    ).toEqual(
+      [
+        ...odd.map((host) => `input http://${host}:${port}/app.js ${host} `),
+        `redirect http://2130706433:${port}/app.js 2130706433 ${base}/as-number`,
+        `redirect http://0x7f.0.0.1:${port}/app.js 0x7f.0.0.1 ${base}/as-hex`,
+      ].sort(),
+    );
+    // The two addresses that redirect were requested, and nothing after them.
+    expect(
+      inScope.requests
+        .slice(before)
+        .map((request) => request.url)
+        .sort(),
+    ).toEqual(["/as-hex", "/as-number"]);
+    expect(run.code).toBe(0);
+    // In its plain form the same address is requested.
+    const plain = await cli(["--scope", "scope.yaml", `${base}/app.js`, "--no-source-maps", "-q"], {
+      fetch: globalThis.fetch,
+      files: { "scope.yaml": SCOPE },
+    });
+    expect((JSON.parse(plain.stdout) as Report).network?.downloaded.map((item) => item.url)).toEqual([
+      `${base}/app.js`,
+    ]);
   });
 
   test("a header that the rules refuse stops the run before anything is sent", async () => {
