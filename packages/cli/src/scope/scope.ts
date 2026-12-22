@@ -58,20 +58,32 @@ export const DEFAULT_CONCURRENCY = 4;
 /** The longest scope file, in bytes of UTF-8 (rule 22). */
 export const MAX_SCOPE_BYTES = 1024 * 1024;
 
-/** Headers that spoof where a request comes from or who sends it. Refused when the file is loaded (rule 7). */
+/**
+ * Rule 7: a header is refused when the file is loaded if proxies use its name
+ * to say where a request came from or where it should go, since sending it
+ * would spoof origin or identity. These are the single names. Whole families
+ * of names are refused with them, see isSpoofingHeader.
+ */
 const SPOOFING_HEADERS = new Set([
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-real-ip",
-  "x-originating-ip",
-  "x-client-ip",
-  "x-remote-ip",
-  "x-remote-addr",
-  "forwarded",
-  "true-client-ip",
-  "cf-connecting-ip",
   "via",
+  "x-host",
+  "x-original-host",
+  "x-http-host-override",
+  "x-original-url",
+  "x-rewrite-url",
+  "x-http-method-override",
+  "x-http-method",
+  "x-method-override",
 ]);
+
+/**
+ * True for a header name, in small letters, that rule 7 refuses: one of the
+ * single names, any name with "forwarded" in it ("Forwarded" itself too), and
+ * any name that ends in "-ip", "-addr" or "clientip".
+ */
+function isSpoofingHeader(lower: string): boolean {
+  return SPOOFING_HEADERS.has(lower) || lower.includes("forwarded") || /(?:-ip|-addr|clientip)$/.test(lower);
+}
 
 /** Headers that the HTTP client owns, or that change how the connection behaves. Refused as well (rule 13). */
 const CLIENT_HEADERS = new Set([
@@ -153,10 +165,12 @@ const A_HOST_NAME =
 /**
  * A host name as rule 23 has it: ASCII, at most 253 characters without its
  * trailing dot, in labels of 1 to 63 letters, digits, hyphens and
- * underscores that neither begin nor end with a hyphen, the last one not all
- * digits. The answer is the name in small letters without the trailing dot,
- * or what is wrong with it. A label that starts with "xn--" is a label like
- * any other: it is not decoded and not checked.
+ * underscores that neither begin nor end with a hyphen, the last one not a
+ * number: not all digits, and not "0x" with hexadecimal digits or with
+ * nothing after it. URL parsers and some resolvers read a name that ends in
+ * such a label as an IP address. The answer is the name in small letters
+ * without the trailing dot, or what is wrong with it. A label that starts
+ * with "xn--" is a label like any other: it is not decoded and not checked.
  */
 function readHostName(text: string): { name: string } | { wrong: string } {
   // Before small letters are made: a few letters outside ASCII turn into ASCII ones when that is done.
@@ -166,18 +180,29 @@ function readHostName(text: string): { name: string } | { wrong: string } {
   if (name.length === 0 || name.length > 253 || !labels.every((label) => HOST_LABEL.test(label))) {
     return { wrong: `is not a host name. ${A_HOST_NAME}` };
   }
-  if (/^[0-9]+$/.test(labels.at(-1) ?? "")) {
+  const last = labels.at(-1) ?? "";
+  if (/^[0-9]+$/.test(last)) {
     return {
       wrong:
         "ends in a label of digits, as an IP address does, and is not one. An IPv4 address is four decimal numbers without leading zeros.",
     };
   }
+  if (/^0x[0-9a-f]*$/.test(last)) {
+    return {
+      wrong:
+        'ends in a label that is a hexadecimal number ("0x" and hexadecimal digits, or none), which some software reads as part of an IP address. An IPv4 address is four decimal numbers without leading zeros.',
+    };
+  }
   return { name };
 }
 
-/** A port as it may follow a host: nothing, or a colon and digits, or none, that make a number up to 65535. */
+/**
+ * What may follow a host (rule 1): nothing, or a port, which is a colon and
+ * one to five digits that make a number up to 65535. A colon with nothing
+ * after it is no port, and neither are six digits.
+ */
 function isPort(text: string): boolean {
-  return text === "" || (/^:[0-9]*$/.test(text) && Number(text.slice(1)) <= 65535);
+  return text === "" || (/^:[0-9]{1,5}$/.test(text) && Number(text.slice(1)) <= 65535);
 }
 
 /** An IPv6 address, which stands for an IPv4 address when it is an IPv4-mapped one (rule 15). */
@@ -205,14 +230,14 @@ function readHostOrIPv4(text: string): CanonicalHost | null {
 
 /**
  * Reads a host as it is written (rule 24): "host", "host:port", "[v6]",
- * "[v6]:port" or a bare IPv6 address. Small letters are made of capitals and
- * one trailing dot is left off (rule 1); nothing else is changed. White space
- * is not trimmed and a non-ASCII name is not converted: for such a host the
- * answer is null, and it is in no scope. An IPv4 address in any notation but
- * four plain decimal parts is not an address here. Most such notations end
- * in digits and are no name either. One that ends in a hexadecimal part has
- * the form of a name, and is in no scope because no entry of a file can name
- * it (see readPattern).
+ * "[v6]:port" or a bare IPv6 address. The port is taken off first, then one
+ * trailing dot, and small letters are made of capitals (rule 1); nothing
+ * else is changed. White space is not trimmed and a non-ASCII name is not
+ * converted: for such a host the answer is null, and it is in no scope. So
+ * it is for a host with something after its colon that is no port, or with
+ * nothing after it. An IPv4 address in any notation but four plain decimal
+ * parts is not an address here, and no name either, since it ends in a
+ * number (rule 23).
  */
 export function canonicalHost(text: string): CanonicalHost | null {
   if (text.startsWith("[")) {
@@ -492,23 +517,7 @@ function readPattern(entry: string): Pattern | string {
 
   const host = readHostName(name);
   if ("wrong" in host) return fail(host.wrong);
-  // No rule of the reference names this one. Rule 23 takes "0x7f" and "0xc0000201" for host names, since
-  // their last label is not all digits, and to a URL parser and to a resolver they are IPv4 addresses. As a
-  // name such an entry could match nothing that is ever requested, and an exclude written that way would
-  // exclude nothing.
-  if (isAddressToUrlParser(host.name)) {
-    return fail("is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.");
-  }
   return wildcard ? { kind: "wildcard", suffix: host.name } : { kind: "host", host: host.name };
-}
-
-/** True for a host name that the URL parser of the platform reads as an IPv4 address. Nothing is made of the address. */
-function isAddressToUrlParser(name: string): boolean {
-  try {
-    return /^[0-9]+(?:\.[0-9]+){3}$/.test(new URL(`http://${name}/`).hostname);
-  } catch {
-    return false;
-  }
 }
 
 /** Where a node stands in the file, for a message. */
@@ -610,7 +619,7 @@ function readHeaders(entry: Entry, where: string, problems: Problems, lines: Lin
     const earlier = spellings.get(lower);
     if (writing !== null) {
       problems.push(`${where}: the header name ${quoted(name)} ${writing}`);
-    } else if (SPOOFING_HEADERS.has(lower)) {
+    } else if (isSpoofingHeader(lower)) {
       problems.push(`${where}: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`);
     } else if (CLIENT_HEADERS.has(lower)) {
       problems.push(
@@ -763,6 +772,37 @@ function directiveProblem(text: string): string | null {
   return null;
 }
 
+/**
+ * Rule 26: a tab may stand inside a quoted string or inside a comment, and
+ * nowhere else, because readers of YAML differ on where else a tab is white
+ * space. The answer is the line of the first tab that stands elsewhere, or
+ * null. The text is taken in the pieces that the YAML reader itself cuts it
+ * into, so a quoted string and a comment are here what they are to it.
+ */
+function strayTabLine(text: string): number | null {
+  let line = 1;
+  // Between the pieces the reader puts marks of its own, which are control characters that no scope file
+  // holds (rule 25). The one in front of a word without quotes, or of the text of a block, says that what
+  // follows is neither a comment nor a quoted string, whatever character it begins with.
+  let unquoted = false;
+  for (const piece of new Lexer().lex(text)) {
+    if (piece === CST.DOCUMENT || piece === CST.FLOW_END || piece === CST.SCALAR) {
+      unquoted = piece === CST.SCALAR;
+      continue;
+    }
+    const tab = piece.indexOf("\t");
+    if (tab >= 0) {
+      const type = unquoted ? "scalar" : CST.tokenType(piece);
+      if (type !== "comment" && type !== "double-quoted-scalar" && type !== "single-quoted-scalar") {
+        return line + piece.slice(0, tab).split("\n").length - 1;
+      }
+    }
+    unquoted = false;
+    line += piece.split("\n").length - 1;
+  }
+  return null;
+}
+
 /** The first line of a message of the YAML reader. */
 function firstLine(message: string): string {
   return (message.split("\n")[0] ?? message).replace(/:$/, "");
@@ -867,6 +907,12 @@ function readScope(text: string): Scope {
     const shown = document.errors.slice(0, MAX_PROBLEMS).map((error) => describeYamlError(error, lines));
     // The YAML reader says some things once for every level it had to give up on.
     throw new ScopeError([...new Set(shown)], Math.max(0, document.errors.length - MAX_PROBLEMS));
+  }
+  const tabLine = strayTabLine(source);
+  if (tabLine !== null) {
+    throw new ScopeError([
+      `The file has a tab at line ${tabLine} that is not inside a quoted string or a comment. A tab may stand there and nowhere else.`,
+    ]);
   }
   const directive = directiveProblem(source);
   if (directive !== null) throw new ScopeError([directive]);

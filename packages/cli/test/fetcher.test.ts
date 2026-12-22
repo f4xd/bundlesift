@@ -150,6 +150,7 @@ describe("a host is checked as the address writes it (rule 24)", () => {
       ["https://3221225985/a.js", "3221225985"],
       ["https://0xc0.0.2.1/a.js", "0xc0.0.2.1"],
       ["https://0xC0000201/a.js", "0xC0000201"],
+      ["https://192.0.2.0x1/a.js", "192.0.2.0x1"],
       ["https://192.0.2.01/a.js", "192.0.2.01"],
       ["https://192.0.513/a.js", "192.0.513"],
       ["https://192.513/a.js", "192.513"],
@@ -173,8 +174,9 @@ describe("a host is checked as the address writes it (rule 24)", () => {
   });
 
   test("a name that a URL parser reads as an address is not requested, whatever the scope holds", async () => {
-    // "0x7f" has the form of a host name and is 0.0.0.127 to a URL parser. A scope file cannot name it; a scope
-    // put together by hand can, and here both the name and the address are in it.
+    // "0x7f" is 0.0.0.127 to a URL parser. Its last label is a number, so a scope file cannot name it and it
+    // is in no scope (rules 23 and 24). A scope put together by hand can hold it, and here both the name and
+    // the address are in it.
     const built = new Scope([
       {
         name: "odd",
@@ -188,7 +190,7 @@ describe("a host is checked as the address writes it (rule 24)", () => {
     ]);
     const { network, fetcher } = setup({ built });
     network.on("https://0.0.0.127/a.js", "ok();");
-    expect(built.match("0x7f")?.name).toBe("odd");
+    expect(built.match("0x7f")).toBeNull();
     expect(built.match("0.0.0.127")?.name).toBe("odd");
     expect(await fetcher.get(input("https://0x7f/a.js"))).toBeNull();
     expect(network.requests).toEqual([]);
@@ -196,6 +198,39 @@ describe("a host is checked as the address writes it (rule 24)", () => {
       { url: "https://0x7f/a.js", host: "0x7f", via: "input", from: null },
     ]);
     expect((await fetcher.get(input("https://0.0.0.127/a.js")))?.body).toBe("ok();");
+  });
+
+  test("a colon with nothing after it, or with six digits, is no port: the address is seen, not touched", async () => {
+    const { network, fetcher } = setup();
+    network.on("https://www.example.com/a.js", "ok();").on("https://192.0.2.1/a.js", "ok();");
+    // To a URL parser each of these is an address in scope: it drops a colon with nothing after it, and reads
+    // any number of digits as a port. By rule 1 such a host is in no scope.
+    const odd = [
+      "https://www.example.com:/a.js",
+      "HTTPS://WWW.EXAMPLE.COM:/a.js",
+      "https://www.example.com.:/a.js",
+      "https://www.example.com:?v=1",
+      "https://192.0.2.1:/a.js",
+      "https://www.example.com:000443/a.js",
+      "https://192.0.2.1:000443/a.js",
+    ];
+    for (const url of odd) {
+      expect(parseHttpUrl(url)?.port, url).toBe("");
+      expect(await fetcher.get(input(url)), url).toBeNull();
+    }
+    expect(network.requests).toEqual([]);
+    expect(fetcher.requestCount).toBe(0);
+    const report = fetcher.report();
+    expect(report.failed).toEqual([]);
+    // Listed as it was written.
+    expect(report.seenNotTouched.map((entry) => entry.url)).toEqual([...odd].sort());
+    expect(report.seenNotTouched.every((entry) => entry.via === "input" && entry.from === null)).toBe(true);
+    // With a port of one to five digits the same host is requested.
+    expect((await fetcher.get(input("https://www.example.com:00443/a.js")))?.finalUrl).toBe(
+      "https://www.example.com/a.js",
+    );
+    expect((await fetcher.get(input("https://192.0.2.1:443/a.js")))?.body).toBe("ok();");
+    expect(network.urls).toEqual(["https://www.example.com/a.js", "https://192.0.2.1/a.js"]);
   });
 
   test("a host that is not plain ASCII, or is not written plainly, is not requested", async () => {
@@ -243,9 +278,12 @@ describe("a host is checked as the address writes it (rule 24)", () => {
       .on("https://www.example.com/d", redirect("https://www.exa\tmple.com/x.js"))
       .on("https://www.example.com/e", redirect("\\\\192.0.2.1/x.js"))
       .on("https://www.example.com/f", redirect("https://WWW.Example.COM./x.js"))
+      .on("https://www.example.com/g", redirect("https://www.example.com:/x.js"))
+      .on("https://www.example.com/h", redirect("//www.example.com:/x.js"))
       .on("https://www.example.com./x.js", "x();")
+      .on("https://www.example.com/x.js", "never();")
       .on("https://192.0.2.1/x.js", "never();");
-    for (const path of ["a", "b", "c", "d", "e"]) {
+    for (const path of ["a", "b", "c", "d", "e", "g", "h"]) {
       expect(await fetcher.get(input(`https://www.example.com/${path}`)), path).toBeNull();
     }
     expect(network.hosts).toEqual(["www.example.com"]);
@@ -259,6 +297,19 @@ describe("a host is checked as the address writes it (rule 24)", () => {
         host: "www.exa\tmple.com",
         via: "redirect",
         from: "https://www.example.com/d",
+      },
+      // A redirect to this very host, written with an empty port, which is then no host in scope (rule 1).
+      {
+        url: "https://www.example.com:/x.js",
+        host: "www.example.com",
+        via: "redirect",
+        from: "https://www.example.com/g",
+      },
+      {
+        url: "https://www.example.com:/x.js",
+        host: "www.example.com",
+        via: "redirect",
+        from: "https://www.example.com/h",
       },
       { url: "https:\\\\192.0.2.1/x.js", host: "192.0.2.1", via: "redirect", from: "https://www.example.com/e" },
     ]);

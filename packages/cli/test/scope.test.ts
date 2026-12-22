@@ -113,9 +113,9 @@ describe("shared conformance cases", () => {
       "scope",
       "valid_files",
     ]);
-    expect(cases.match).toHaveLength(41);
-    expect(cases.invalid_files).toHaveLength(109);
-    expect(cases.valid_files).toHaveLength(17);
+    expect(cases.match).toHaveLength(65);
+    expect(cases.invalid_files).toHaveLength(149);
+    expect(cases.valid_files).toHaveLength(27);
     expect(cases.redirects).toHaveLength(3);
   });
 
@@ -128,6 +128,15 @@ describe("shared conformance cases", () => {
     const word = "is not a plain word";
     const reserved = "is a word that YAML may read as something other than a string";
     const block = 'name: is written as a block, after "|" or ">"';
+    const hexadecimal = "ends in a label that is a hexadecimal number";
+    const tab = (line: number): string =>
+      `The file has a tab at line ${line} that is not inside a quoted string or a comment.`;
+    const glued = (line: number): string =>
+      `The file is not valid YAML: Comments must be separated from other tokens by white space characters at line ${line},`;
+    const spoofs = (name: string): [string, string] => [
+      `spoofing header ${name}`,
+      `"${name}" is refused because it spoofs the origin or identity of a request.`,
+    ];
     const expected: Record<string, string> = {
       "missing version": "version: missing",
       "unsupported version": "version: 2 is not supported",
@@ -238,6 +247,35 @@ describe("shared conformance cases", () => {
       "raw line separator in a comment": "The file has the character U+2028 in it, at line 1.",
       "raw control character in a comment": "The file has the character U+0001 in it, at line 1.",
       "raw next-line character after an entry": "The file has the character U+0085 in it, at line 5.",
+      "last label is a hexadecimal number": `include[0]: "a.0x1f" ${hexadecimal}`,
+      "last label is a hexadecimal number in capitals": `include[0]: "example.0X1F" ${hexadecimal}`,
+      "last label is 0x alone": `include[0]: "a.0x" ${hexadecimal}`,
+      "wildcard above a hexadecimal last label": `include[0]: "*.a.0x7f" ${hexadecimal}`,
+      "excluded name with a hexadecimal last label": `exclude[0]: "a.0x1f" ${hexadecimal}`,
+      "IPv4 address followed by a dot": 'include[0]: "192.0.2.1." ends in a label of digits',
+      "excluded IPv4 address followed by a dot": 'exclude[0]: "192.0.2.1." ends in a label of digits',
+      "tab after an unquoted value": tab(3),
+      "tab between key and value": tab(3),
+      "tab between a value and its comment": tab(3),
+      "tab after the version key": tab(1),
+      "line that holds only a tab": tab(5),
+      "tab before a comment on its own line": tab(5),
+      "tab inside a flow list": tab(4),
+      "tab after a comma in a flow list": tab(4),
+      "tab after a quoted value": tab(3),
+      "comment directly after a closing bracket": glued(4),
+      "comment directly after a double-quoted value": glued(3),
+      "comment directly after a single-quoted value": glued(3),
+      "comment directly after a closing brace": glued(5),
+      "comment directly after a comma": glued(4),
+      ...Object.fromEntries(
+        [
+          ...["Fastly-Client-IP", "X-Cluster-Client-IP", "X-Forwarded", "Forwarded-For", "X-Forwarded-Proto"],
+          ...["X-Forwarded-Port", "X-Forwarded-Server", "x-my-FORWARDED-thing", "X-Azure-ClientIP", "X-ProxyUser-Ip"],
+          ...["X-Custom-Addr", "X-Host", "X-Original-Host", "X-HTTP-Host-Override", "X-Original-URL", "X-Rewrite-URL"],
+          ...["X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"],
+        ].map(spoofs),
+      ),
     };
     // These two files use more than one thing that YAML has and the format does not; each use is named.
     const several: Record<string, number> = { "anchor and alias": 2, "merge key": 3 };
@@ -276,8 +314,10 @@ describe("matching, rules 1 to 4, 15 and 24", () => {
       "Www.Example.COM.",
       "example.com:8443",
       "example.com.:8443",
-      "example.com:",
-      "example.com:000443",
+      "example.com:0",
+      "example.com:080",
+      "example.com:00443",
+      "example.com:65535",
       "a.b.c.example.com",
       "xn--bcher-kva.example",
       "XN--BCHER-KVA.example:8443",
@@ -287,17 +327,41 @@ describe("matching, rules 1 to 4, 15 and 24", () => {
     expect(scope.match("example.com..")).toBeNull();
     expect(scope.match(".example.com")).toBeNull();
     // An address has no port or trailing dot either when it is compared.
-    for (const host of ["192.0.2.1", "192.0.2.1.", "192.0.2.1:8080", "192.0.2.1.:8080"]) {
+    for (const host of ["192.0.2.1", "192.0.2.1.", "192.0.2.1:8080", "192.0.2.1.:8080", "192.0.2.1:65535"]) {
       expect(scope.match(host)?.name, host).toBe("main");
     }
-    // What follows the colon is a port only when it is a number up to 65535.
+    for (const host of ["[2001:db8::1]:443", "[2001:db8::1]:0", "[2001:DB8::1]:65535"]) {
+      expect(scope.match(host)?.name, host).toBe("main");
+    }
+    // What follows the colon is a port only when it is one to five digits that make a number up to 65535.
+    // With anything else there, or with nothing, the host is in no scope.
     for (const host of [
+      "example.com:",
+      "www.example.com:",
+      "example.com.:",
+      "192.0.2.1:",
+      "192.0.2.1.:",
+      "[2001:db8::1]:",
+      "example.com:000080",
+      "example.com:000443",
+      "192.0.2.1:000080",
+      "[2001:db8::1]:000443",
       "example.com:65536",
       "example.com:99999",
+      "[2001:db8::1]:65536",
       "example.com:80a",
       "example.com:-1",
       "example.com:+80",
+      "example.com: 80",
+      "example.com:80 ",
+      "example.com::80",
+      "example.com:80:",
     ]) {
+      expect(scope.match(host), host).toBeNull();
+    }
+    // The port is taken off first, and then the dot: a dot after the port is no trailing dot of the host.
+    expect(scope.match("www.example.com.:443")?.name).toBe("main");
+    for (const host of ["www.example.com:443.", "192.0.2.1:443.", "www.example.com.:443.", "[2001:db8::1]:443."]) {
       expect(scope.match(host), host).toBeNull();
     }
   });
@@ -391,10 +455,18 @@ describe("matching, rules 1 to 4, 15 and 24", () => {
       expect(scope.match(host), host).toBeNull();
     }
     expect(scope.match("192.0.2.1")?.name).toBe("main");
-    // In hexadecimal the last label is not all digits, so such a host has the form of a name. No entry can
-    // name it, as the tests of the entries show, so it is in no scope either.
-    for (const host of ["0x7f", "0x7f.0x0.0x0.0x1", "192.0.2.0x1", "0xc0.0x0.0x2.0x1"]) {
+    // A last label in hexadecimal is a number too (rule 23), so such a host is no name either.
+    for (const host of ["0x7f", "0x7f.0x0.0x0.0x1", "192.0.2.0x1", "0xc0.0x0.0x2.0x1", "0XC0000201", "0x"]) {
       expect(scope.match(host), host).toBeNull();
+    }
+    // Below a wildcard as well: a name that ends in a number is in no scope, whatever is included.
+    const wide = parseScope(base('    include: ["*.test", "*.example", "*.0xg"]'));
+    for (const host of ["www.example.test", "a.example", "a.0xg", "0x1f.example", "a.0X1G.0xg"]) {
+      expect(wide.match(host)?.name, host).toBe("a");
+    }
+    for (const host of ["a.0x1f", "example.0x1f", "a.0X1F", "a.0x", "a.0X", "a.example.0x1f.", "a.0x1f:443"]) {
+      expect(canonicalHost(host), host).toBeNull();
+      expect(wide.match(host), host).toBeNull();
     }
   });
 
@@ -442,7 +514,7 @@ describe("matching, rules 1 to 4, 15 and 24", () => {
       "https://example.com",
       "https://example.com?x=1",
       "https://example.com#f",
-      "https://example.com:/a",
+      "https://example.com:00443/a",
       "https://[2001:db8::1]/a",
       "https://[2001:DB8::1]:8443/a",
       "https://[::ffff:192.0.2.1]/a.js",
@@ -475,6 +547,15 @@ describe("matching, rules 1 to 4, 15 and 24", () => {
       "https://[192.0.2.1]/a.js",
       "https://example.com:99999/a",
       "https:///example.com/a",
+      // A colon with nothing after it is no port (rule 1), though a URL parser takes it for none at all.
+      "https://example.com:/a",
+      "https://example.com:",
+      "https://www.example.com:?x=1",
+      "https://192.0.2.1:/a.js",
+      "https://[2001:db8::1]:/a",
+      "https://example.com:000080/a",
+      "https://example.com:443./a",
+      "https://example.0x1f/a",
     ]) {
       expect(scope.matchAddress(address), JSON.stringify(address)).toBeNull();
     }
@@ -603,10 +684,8 @@ describe("entries, rules 9, 10, 18 and 23", () => {
       "1.example.com",
       "123.example",
       "1a.2b.3c",
-      "a.0x1f",
       "0x7g",
       "0x7f.example",
-      "0x100000000",
       `${"a".repeat(63)}.example.com`,
       `${"a.".repeat(126)}a`,
       `${"a.".repeat(126)}a.`,
@@ -672,30 +751,53 @@ describe("entries, rules 9, 10, 18 and 23", () => {
     }
   });
 
-  test("an IPv4 address in hexadecimal is no entry either, though no rule names it", () => {
-    // By rule 23 these have the form of a host name: the last label is not all digits. A URL parser and a
-    // resolver read each as an IPv4 address, so as a name the entry would match nothing that is ever requested,
-    // and an exclude written this way would exclude nothing. The refusal is kept for that reason.
-    const unusual = "is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.";
+  /** What the URL parser of the platform makes of a host, or null when it refuses it. */
+  const toUrlParser = (host: string): string | null => {
+    try {
+      return new URL(`http://${host}/`).hostname;
+    } catch {
+      return null;
+    }
+  };
+
+  test("rule 23: a last label that is a hexadecimal number is a number too", () => {
+    // "0x" and then hexadecimal digits, or none. A URL parser and some resolvers read a name that ends so as
+    // an IP address, so as a name the entry would match nothing that is ever requested, and an exclude written
+    // this way would exclude nothing.
+    const hexadecimal =
+      'ends in a label that is a hexadecimal number ("0x" and hexadecimal digits, or none), which some software reads as part of an IP address. An IPv4 address is four decimal numbers without leading zeros.';
     for (const text of [
+      "a.0x1f",
+      "example.0x1f",
+      "a.0X1F",
+      "example.0XdeadBEEF",
+      "a.0x",
+      "a.0X",
+      "a.0x1f.",
       "0x7f",
       "0x7f.",
       "0xc0000201",
       "0XC0000201",
+      "0x100000000",
       "192.0.2.0x1",
       "0xc0.0x0.0x2.0x1",
       "1.0x7f",
       "0x",
     ]) {
-      expect(entry(text), text).toEqual([`programmes[0].include[0]: "${text}" ${unusual}`]);
-      expect(entry(`*.${text}`), text).toEqual([`programmes[0].include[0]: "*.${text}" ${unusual}`]);
+      expect(entry(text), text).toEqual([`programmes[0].include[0]: "${text}" ${hexadecimal}`]);
+      expect(entry(`*.${text}`), text).toEqual([`programmes[0].include[0]: "*.${text}" ${hexadecimal}`]);
       expect(problems(base(`    include: ["example.com"]\n    exclude: ["${text}"]`)), text).toEqual([
-        `programmes[0].exclude[0]: "${text}" ${unusual}`,
+        `programmes[0].exclude[0]: "${text}" ${hexadecimal}`,
       ]);
+      // The URL parser of the platform reads such a name as an address, or refuses it as one that is wrong.
+      const read = toUrlParser(text);
+      expect(read === null || /^[0-9]+(?:\.[0-9]+){3}$/.test(read), `${text}: ${read}`).toBe(true);
     }
-    // What no software reads as an address is a name like any other.
-    for (const text of ["a.0x1f", "0x7g", "0x7f.example", "x0x7f", "0x100000000", "example.0x"]) {
+    // A last label that only begins like one is a label like any other, and so is such a number further left.
+    for (const text of ["a.0xg", "a.0x1g", "0x1f.example.com", "a.x0", "a.x0x1f", "a.0x-1", "a.0x_1", "a.00x1"]) {
       expect(entry(text), text).toEqual([]);
+      expect(entry(`*.${text}`), text).toEqual([]);
+      expect(toUrlParser(text), text).toBe(text);
     }
   });
 
@@ -755,10 +857,32 @@ describe("entries, rules 9, 10, 18 and 23", () => {
         `programmes[0].include[0]: "${text}" puts a wildcard in front of an IP address.`,
       ]);
     }
+    // An address or a range followed by a dot is neither, and no host name. As a host that is checked, the
+    // same address is matched without its dot (rule 1).
+    const dotted: Array<[string, string]> = [
+      ["192.0.2.1.", "ends in a label of digits, as an IP address does, and is not one."],
+      ["198.51.100.7.", "ends in a label of digits, as an IP address does, and is not one."],
+      ["192.0.2.0/28.", "is not a valid range: the prefix length is not a number."],
+      ["192.0.2.0./28", "has a path."],
+      ["2001:db8::1.", "has a port, or is not a valid IPv6 address."],
+      ["2001:db8::/32.", "is not a valid range: the prefix length is not a number."],
+      ["::1.", "has a port, or is not a valid IPv6 address."],
+    ];
+    for (const [text, reason] of dotted) {
+      expect(entry(text), text).toHaveLength(1);
+      expect(entry(text)[0], text).toContain(`programmes[0].include[0]: "${text}" ${reason}`);
+      expect(problems(base(`    include: ["example.com"]\n    exclude: ["${text}"]`))[0], text).toContain(
+        `programmes[0].exclude[0]: "${text}" ${reason}`,
+      );
+    }
+    const scope = parseScope(base('    include: ["192.0.2.1", "198.51.100.0/24"]'));
+    expect(scope.match("192.0.2.1.")?.name).toBe("a");
+    expect(scope.match("198.51.100.7.")?.name).toBe("a");
+    expect(scope.match("198.51.100.7.:8443")?.name).toBe("a");
   });
 });
 
-describe("lists, keys and names, rules 11, 12, 21, 22 and 25", () => {
+describe("lists, keys and names, rules 11, 12, 21, 22, 25 and 26", () => {
   test("rule 11: include and exclude are lists of strings, and a key with no value is an error", () => {
     expect(problems(base("    include:"))).toEqual([
       "programmes[0].include: has no value. It must be a list of strings.",
@@ -1126,9 +1250,10 @@ describe("lists, keys and names, rules 11, 12, 21, 22 and 25", () => {
       "An anchor (&x) at line 3. Anchors are not read; write a value out where it is used.",
     ]);
 
-    // Tabs and line ends of either kind are fine, and so is every character that is neither kind of thing.
+    // Line ends of either kind are fine, a tab in a note or in quotes is, and so is every character that is
+    // neither kind of thing.
     const fine = [
-      `${one}\t# a tab before the note, and one\tin it`,
+      `${one} # a note with a tab\tin it`,
       `${one}\n    request: { user_agent: "tool/1.0\tand a tab" }`,
       `${one}\n`.replaceAll("\n", "\r\n"),
       `${one} # caf\u{e9} \u{a0}\u{ad}\u{200b}\u{202e}\u{3000}\u{fffd}\u{1f600}`,
@@ -1143,32 +1268,173 @@ describe("lists, keys and names, rules 11, 12, 21, 22 and 25", () => {
     expect(problems(`\u{feff}${one}`)).toEqual([]);
     const marked = Uint8Array.from([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(one)]);
     expect(parseScopeBytes(marked).programmes).toHaveLength(1);
+    // Inside a comment one is ignored, like any other character of a comment.
+    expect(problems(`${one}\n# \u{feff}\n`)).toEqual([]);
+    expect(problems(`# \u{feff} a note\n${one} # and \u{feff} one more`)).toEqual([]);
+  });
+
+  test("rule 26: a tab stands inside a quoted string or inside a comment, and nowhere else", () => {
+    const told = (line: number): string =>
+      `The file has a tab at line ${line} that is not inside a quoted string or a comment. A tab may stand there and nowhere else.`;
+    const one = base('    include: ["example.com"]');
+    const stray: Array<[file: string, line: number]> = [
+      // After a value, between a key and its value, in front of a comment.
+      ['version: 1\nprogrammes:\n  - name: a\t\n    include: ["example.com"]\n', 3],
+      ['version: 1\nprogrammes:\n  - name:\ta\n    include: ["example.com"]\n', 3],
+      ['version: 1\nprogrammes:\n  - name: a\t# c\n    include: ["example.com"]\n', 3],
+      ['version:\t1\nprogrammes:\n  - name: a\n    include: ["example.com"]\n', 1],
+      [named('"a"\t'), 3],
+      [named("'a'\t"), 3],
+      [named("a\tb"), 3],
+      [`${one}\t`, 4],
+      [withRequest("rate_limit: { requests_per_second:\t2 }"), 6],
+      // On a line of its own, alone, among spaces or in front of a comment.
+      [`${one}\n\t\n`, 5],
+      [`${one}\n\t# c\n`, 5],
+      [`${one}\n    request: {}\n \t \n`, 6],
+      [`\t\n${one}`, 1],
+      // In a list or a mapping in brackets.
+      [base('    include: [\t"example.com"]'), 4],
+      [base('    include: ["example.com",\t"a.example"]'), 4],
+      [base('    include: ["example.com"\t]'), 4],
+      [base('    include:\t["example.com"]'), 4],
+      [base('    include:\n      -\t"example.com"'), 5],
+      [withRequest('headers: {\t"X-Research": "v" }'), 6],
+      [withRequest('headers: { "X-Research":\t"v" }'), 6],
+      // Around the document.
+      [`%YAML\t1.2\n---\n${one}`, 1],
+      [`---\t\n${one}`, 1],
+      [`${one}\n...\t\n`, 5],
+    ];
+    for (const [file, line] of stray) {
+      expect(problems(file), JSON.stringify(file)).toEqual([told(line)]);
+      expect(() => parseScopeBytes(new TextEncoder().encode(file)), JSON.stringify(file)).toThrow(told(line));
+    }
+    // The first one is named, and it is the only problem, whatever else is wrong with the file.
+    expect(problems('version:\t2\nprogrammes:\n  - name: a\t\n    include: ["example.com:80"]\n')).toEqual([told(1)]);
+    // Lines are counted by any of the three line ends.
+    expect(problems('version: 1\r\nprogrammes:\r  - name: a\t\r\n    include: ["example.com"]\r\n')).toEqual([told(3)]);
+    // Where YAML has its own word for a tab, the file is refused in the words of YAML.
+    expect(problems('version: 1\nprogrammes:\n  - name: a\n\t  include: ["example.com"]')).toEqual([
+      "The file is not valid YAML: Tabs are not allowed as indentation at line 4, column 1.",
+    ]);
+
+    // Inside a comment and inside quotes of either kind a tab may stand.
+    const fine = [
+      `${one} # a note with a tab\tin it`,
+      `#\ta note\n${one}`,
+      `${one}\n    # a note\t\n`,
+      `${one}\n    request: { user_agent: "tool/1.0\tand a tab" }`,
+      `${one}\n    request: { user_agent: 'tool/1.0\tand a tab' }`,
+      withRequest('headers: { "X-Research": "a\tb" }'),
+      `%YAML 1.2 # a note\twith a tab\n---\n${one}`,
+    ];
+    for (const file of fine) expect(problems(file), JSON.stringify(file)).toEqual([]);
+    expect(parseScope(withRequest('user_agent: "a\tb"')).programmes[0]?.request.userAgent).toBe("a\tb");
+    // In quotes a tab is part of the value, and is judged by the rule for that value.
+    expect(parseScope(named('"a\t"')).programmes[0]?.name).toBe("a");
+    expect(problems(named('"a\tb"'))).toEqual([
+      'programmes[0].name: has a character in it that does not print ("\\t"). A name has 1 to 100 printable characters.',
+    ]);
+    expect(problems(base('    include: ["example\t.com"]'))).toEqual([
+      'programmes[0].include[0]: "example\\t.com" contains white space. Entries are bare hosts, wildcards, IP addresses or ranges.',
+    ]);
+    expect(problems(withRequest('headers: { "X\tA": "v" }'))).toEqual([
+      'programmes[0].request.headers: "X\\tA" is not a valid header name.',
+    ]);
+    expect(problems(withRequest('user_agent: "a\t"'))[0]).toContain(
+      "user_agent: begins or ends with a space or a tab.",
+    );
+  });
+
+  test("rule 26: a comment starts at the beginning of a line or after a space", () => {
+    const one = base('    include: ["example.com"]');
+    const fine = [
+      `# c\n${one}`,
+      `${one} # c`,
+      `${one} #c`,
+      `${one}  # c`,
+      `${one}\n    # c`,
+      `${one}\n#`,
+      named("a #c"),
+      named('"a" # c'),
+      base('    include: ["example.com", # c\n      "a.example"]'),
+      base('    include: [ # c\n      "example.com"]'),
+      base('    include: # c\n      - "example.com"'),
+      base('    include:\n      - # c\n        "example.com"'),
+      'version: 1 # c\nprogrammes: # c\n  - name: a # c\n    include: ["example.com"] # c',
+    ];
+    for (const file of fine) expect(problems(file), JSON.stringify(file)).toEqual([]);
+    expect(parseScope(named("a #c")).programmes[0]?.name).toBe("a");
+    // In quotes a "#" is part of the value.
+    expect(parseScope(named('"a#c"')).programmes[0]?.name).toBe("a#c");
+    expect(parseScope(named("'a #c'")).programmes[0]?.name).toBe("a #c");
+
+    // Directly after a value in quotes, a bracket, a brace, a comma or a colon it is an error.
+    const glued: Array<[file: string, line: number]> = [
+      [`${one}# c`, 4],
+      [named('"a"#c'), 3],
+      [named("'a'#c"), 3],
+      [`${one}\n    request: {}#c`, 5],
+      [base('    include: ["example.com",# c\n      "a.example"]'), 4],
+      [base('    include: [# c\n      "example.com"]'), 4],
+      [`${one}\n    request: {# c\n      user_agent: "a" }`, 5],
+      [base('    include: ["example.com"#c\n    ]'), 4],
+      ['{"version": 1, "programmes": [{"name":# c\n "a", "include": ["example.com"]}]}', 1],
+    ];
+    for (const [file, line] of glued) {
+      const found = problems(file);
+      expect(found, JSON.stringify(file)).toHaveLength(1);
+      expect(found[0], JSON.stringify(file)).toMatch(
+        new RegExp(
+          `^The file is not valid YAML: Comments must be separated from other tokens by white space characters at line ${line}, column \\d+\\.$`,
+        ),
+      );
+    }
+    // Directly after a word without quotes it is part of the word, which is then no plain word (rule 19),
+    // and after the number of the version it makes something that is no number (rule 20).
+    expect(problems(named("a#c"))).toEqual([
+      'programmes[0].name: must be in quotes: "a#c" is not a plain word. Without quotes a string starts with a letter and goes on with letters, digits, dots, hyphens and underscores.',
+    ]);
+    expect(problems('version: 1#c\nprogrammes:\n  - name: a\n    include: ["example.com"]')).toEqual([
+      "version: 1#c is not supported. This tool reads version 1, written as the plain number 1.",
+    ]);
+    expect(problems(base('    include:# c\n      - "example.com"')).length).toBeGreaterThan(0);
   });
 });
 
 describe("the request block, rules 7, 13, 14, 16, 17 and 20", () => {
   const owned = "is refused because the HTTP client owns it, or it changes how the connection behaves.";
 
-  test("rule 7: every header that spoofs origin or identity is refused, in any case", () => {
-    for (const header of [
-      "X-Forwarded-For",
-      "X-Forwarded-Host",
-      "X-Real-IP",
-      "X-Originating-IP",
-      "X-Client-IP",
-      "X-Remote-IP",
-      "X-Remote-Addr",
-      "Forwarded",
-      "True-Client-IP",
-      "CF-Connecting-IP",
-      "Via",
-    ]) {
+  test("rule 7: a header by which proxies say where a request came from or should go is refused, in any case", () => {
+    const refused = [
+      // The single names.
+      ...["Via", "Forwarded", "X-Host", "X-Original-Host", "X-HTTP-Host-Override", "X-Original-URL", "X-Rewrite-URL"],
+      ...["X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"],
+      // Every name with "forwarded" in it.
+      ...["X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port", "X-Forwarded-Server"],
+      ...["X-Forwarded", "Forwarded-For", "X-My-Forwarded-Thing", "XForwardedFor", "Forwardedx", "unforwarded"],
+      // Every name that ends in "-ip", "-addr" or "clientip".
+      ...["X-Real-IP", "X-Originating-IP", "X-Client-IP", "X-Remote-IP", "True-Client-IP", "CF-Connecting-IP"],
+      ...["X-Edge-Client-IP", "X-Cluster-Client-IP", "X-ProxyUser-Ip", "X-IP", "-ip"],
+      ...["X-Remote-Addr", "X-Custom-Addr", "-addr", "X-ClientIP", "ClientIP", "X_clientip"],
+    ];
+    for (const header of refused) {
       for (const name of [header, header.toLowerCase(), header.toUpperCase()]) {
         expect(problems(withRequest(`headers: { "${name}": "x" }`)), name).toEqual([
           `programmes[0].request.headers: "${name}" is refused because it spoofs the origin or identity of a request.`,
         ]);
       }
     }
+    // A name that only resembles one of them is a header like any other.
+    const fine = [
+      ...["X-Zip", "X-Membership", "X-Hostname", "X-Bug-Bounty", "X-Address", "IP", "Addr", "X_ip", "Xip", "X-Ipv4"],
+      ...["X-Addr-Book", "X-Client-IP-Note", "X-Via", "Via-X", "X-Host-Id", "X-Original-Hostname", "X-HTTP-Methods"],
+      ...["X-Rewrite-URLs", "X-Forward", "X-Forwarding", "X-Clientip-Id", "X-Original-URL-Note", "Client-Id"],
+    ];
+    const file = withRequest(`headers: { ${fine.map((name) => `"${name}": "v"`).join(", ")} }`);
+    expect(problems(file)).toEqual([]);
+    expect(Object.keys(parseScope(file).programmes[0]?.request.headers ?? {})).toEqual(fine);
   });
 
   test("rule 13: headers that the HTTP client owns or that change the connection are refused, in any case", () => {

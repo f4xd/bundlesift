@@ -54,6 +54,7 @@ const VALUES = [
   ...["example.net/app", "a.*.example.net", "*", "*example.net", "[2001:db8::1]", "example.net\\0", "", "0x7f.1"],
   ...["-bad-.example.net", "192.0.2.0/255.255.255.0", "*.192.0.2.1", "caf\\xE9", "a\\nb", " a", "a ", "x\\x07"],
   ...["X-Real-IP", "Connection", "Transfer-Encoding", "Via", "Keep-Alive", "TE", "x-research", "x forwarded", "7"],
+  ...["X-Forwarded-Proto", "X-Host", "X-Hostname", "X-ClientIP", "X-Zip", "a.0x1f", "a.0xg", "example.0X"],
   ...["xn--bcher-kva.example", "xn--a.example", "b\u{fc}cher.example", "\u{ff10}.example.net", "0x7f", "0x7f.example"],
   ...["example.123", "a-.example.net", "3221225985", "192.0.2.01", "yes", "No", "1000", "0.001", "a\\x85b", "a\\Lb"],
 ];
@@ -78,12 +79,23 @@ const MORE_KEYS = [
   "<<",
 ];
 
-const REFUSED_HEADERS = [
-  ...["x-forwarded-for", "x-forwarded-host", "x-real-ip", "x-originating-ip", "x-client-ip", "x-remote-ip"],
-  ...["x-remote-addr", "forwarded", "true-client-ip", "cf-connecting-ip", "via"],
+/** Rule 13: the headers that the HTTP client owns, or that change how the connection behaves. */
+const CLIENT_HEADERS = [
   ...["host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer"],
   ...["expect", "proxy-authorization", "proxy-connection"],
 ];
+/** Rule 7: the single names by which proxies say where a request came from or where it should go. */
+const PROXY_HEADERS = [
+  ...["via", "forwarded", "x-host", "x-original-host", "x-http-host-override", "x-original-url", "x-rewrite-url"],
+  ...["x-http-method-override", "x-http-method", "x-method-override"],
+];
+
+/** Rules 7 and 13 for one header name, read literally. */
+function isRefusedHeader(header: string): boolean {
+  const lower = header.toLowerCase();
+  if (CLIENT_HEADERS.includes(lower) || PROXY_HEADERS.includes(lower)) return true;
+  return lower.includes("forwarded") || ["-ip", "-addr", "clientip"].some((end) => lower.endsWith(end));
+}
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 /** Rule 16: printable ASCII with tabs inside, nothing blank at either end, not empty. */
 const ONE_LINE = /^[!-~](?:[ -~\t]*[!-~])?$/;
@@ -153,7 +165,11 @@ function hostNameProblems(text: string): string[] {
     if (!madeOf(label, `${LETTERS}${DIGITS}-_`)) return ["a label has a character that a host name cannot have"];
     if (label.startsWith("-") || label.endsWith("-")) return ["a label begins or ends with a hyphen"];
   }
-  if (madeOf(labels.at(-1) ?? "", DIGITS)) return ["the last label of a host name is all digits"];
+  const last = (labels.at(-1) ?? "").toLowerCase();
+  if (madeOf(last, DIGITS)) return ["the last label of a host name is all digits"];
+  if (last.startsWith("0x") && madeOf(last.slice(2), `${DIGITS}abcdef`)) {
+    return ["the last label of a host name is a hexadecimal number"];
+  }
   return [];
 }
 
@@ -245,7 +261,7 @@ function literalProblems(data: unknown): string[] {
       if (new Set(lower).size !== lower.length) found.push("two header names differ only in case");
       for (const [header, value] of Object.entries(headers)) {
         if (!TOKEN.test(header)) found.push("a header name is not a token");
-        if (REFUSED_HEADERS.includes(header.toLowerCase())) found.push("a refused header");
+        if (isRefusedHeader(header)) found.push("a refused header");
         oneLine(value, "a header value");
       }
     }
@@ -308,6 +324,31 @@ function checkLoaded(scope: Scope, given: string): void {
   });
   expect(extras, text).toBe(0);
   expect(notPlain, text).toEqual([]);
+
+  // Rule 26: a tab stands in quotes or in a comment and nowhere else, and a comment starts at the beginning
+  // of a line or after a space. The text is walked character by character, with the places of the quoted
+  // strings taken from the second reading.
+  const inQuotes = new Set<number>();
+  visit(document, (_index, node) => {
+    if (!isScalar(node) || (node.type !== "QUOTE_DOUBLE" && node.type !== "QUOTE_SINGLE")) return;
+    const [start = 0, end = 0] = node.range ?? [];
+    for (let at = start; at < end; at++) inQuotes.add(at);
+  });
+  // A byte order mark at the very start is no part of the first line.
+  const first = text.startsWith("\u{feff}") ? 1 : 0;
+  let comment = false;
+  for (let at = first; at < text.length; at++) {
+    const character = text[at];
+    if (character === "\n" || character === "\r") {
+      comment = false;
+    } else if (!comment && !inQuotes.has(at)) {
+      if (character === "#") {
+        expect(at === first || [" ", "\n", "\r"].includes(text[at - 1] ?? ""), text).toBe(true);
+        comment = true;
+      }
+      expect(character, text).not.toBe("\t");
+    }
+  }
   // Rule 20, on the numbers as they are written.
   visit(document, {
     Pair(_index, pair) {
@@ -368,8 +409,12 @@ function checkLoaded(scope: Scope, given: string): void {
       const dotted = name.endsWith(".") ? name : `${name}.`;
       // A name of 253 characters has no room for a label in front of it.
       if (dotted.length > 254) continue;
-      for (const host of [name, name.toUpperCase(), dotted, `${name}:8443`]) {
+      for (const host of [name, name.toUpperCase(), dotted, `${name}:8443`, `${dotted}:0`, `${name}:00080`]) {
         expect(scope.match(host), `${host} in ${text}`).not.toBeNull();
+      }
+      // Rule 1: with nothing after the colon, or with something there that is no port, it is in no scope.
+      for (const host of [`${name}:`, `${name}:000080`, `${name}:65536`, `${name}:80.`, `${name}::80`]) {
+        expect(scope.match(host), `${host} in ${text}`).toBeNull();
       }
     }
   });
@@ -379,6 +424,7 @@ function checkLoaded(scope: Scope, given: string): void {
     ...["", " ", "a b", "http://example.com/", "example.com/x", "user@example.com", "example.com\0"],
     ...[" example.com", "example.com ", "example.com\n", "\texample.org", "b\u{fc}cher.example", "ex\u{e4}mple.com"],
     ...["3221225985", "0xc0.0.2.1", "192.0.2.01", "192.0.513", "0300.0.2.1", "127.1", "010.0.0.1", "1.2.3"],
+    ...["example.com:", "192.0.2.1:", "[2001:db8::1]:", "example.com:000080", "a.0x1f", "example.0X", "0x7f"],
   ]) {
     expect(scope.match(host), `${JSON.stringify(host)} in ${text}`).toBeNull();
   }
