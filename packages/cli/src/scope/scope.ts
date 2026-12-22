@@ -1,10 +1,23 @@
-import { isAlias, isMap, isNode, isScalar, LineCounter, parseDocument, visit, type Document } from "yaml";
+import {
+  CST,
+  isAlias,
+  isMap,
+  isNode,
+  isScalar,
+  isSeq,
+  Lexer,
+  LineCounter,
+  parseDocument,
+  visit,
+  type Document,
+} from "yaml";
 import { visibleLine } from "../terminal.ts";
-import { cidrContains, parseCidr, parseIp, type Cidr, type IpAddress } from "./ip.ts";
+import { cidrContains, formatIPv4, isMappedIPv6, parseCidr, parseIp, type Cidr, type IpAddress } from "./ip.ts";
 
 /**
  * The scope file, version 1. The format is described in docs/scope-file.md and
- * is shared with the recon tool; both must read a file the same way.
+ * is shared with the recon tool; both must read a file the same way, so this
+ * reader accepts what the rules there accept and refuses the rest.
  */
 
 export type Pattern =
@@ -14,7 +27,7 @@ export type Pattern =
   | { kind: "cidr"; cidr: Cidr };
 
 export interface RequestSettings {
-  /** Null means the default of the tool, and so does a blank value. */
+  /** Null means the default of the tool. */
   userAgent: string | null;
   headers: Record<string, string>;
   requestsPerSecond: number;
@@ -22,6 +35,7 @@ export interface RequestSettings {
 }
 
 export interface Programme {
+  /** The name as the file has it, without white space around it. */
   name: string;
   include: Pattern[];
   exclude: Pattern[];
@@ -30,6 +44,9 @@ export interface Programme {
 
 export const DEFAULT_REQUESTS_PER_SECOND = 2;
 export const DEFAULT_CONCURRENCY = 4;
+
+/** The longest scope file, in bytes of UTF-8 (rule 22). */
+export const MAX_SCOPE_BYTES = 1024 * 1024;
 
 /** Headers that spoof where a request comes from or who sends it. Refused when the file is loaded (rule 7). */
 const SPOOFING_HEADERS = new Set([
@@ -46,8 +63,20 @@ const SPOOFING_HEADERS = new Set([
   "via",
 ]);
 
-/** Headers the HTTP client sets itself. Refused when the file is loaded (rule 13). */
-const CLIENT_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection"]);
+/** Headers that the HTTP client owns, or that change how the connection behaves. Refused as well (rule 13). */
+const CLIENT_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "te",
+  "trailer",
+  "expect",
+  "proxy-authorization",
+  "proxy-connection",
+]);
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
@@ -58,19 +87,11 @@ const MAX_PROBLEMS = 100;
 const MAX_QUOTED = 200;
 const MAX_PROBLEM_LENGTH = 1000;
 
-/** A value from the file, in quotes, for a message. A long one is cut. */
+/** A value from the file, in quotes, for a message. A long one is cut, after what does not show is written out. */
 function quoted(text: string): string {
-  if (text.length <= MAX_QUOTED) return visibleLine(JSON.stringify(text));
-  const start = visibleLine(JSON.stringify(text.slice(0, MAX_QUOTED)));
-  return `${start} (the first ${MAX_QUOTED} of ${text.length} characters)`;
-}
-
-/** What a value is, for a message, when it is not what was asked for. */
-function described(value: unknown): string {
-  if (typeof value === "string") return quoted(value);
-  if (typeof value === "number" || typeof value === "boolean" || value === null) return String(value);
-  if (Array.isArray(value)) return "a list";
-  return isMapping(value) ? "a mapping" : "a value of another kind";
+  const shown = visibleLine(JSON.stringify(text));
+  if (shown.length <= MAX_QUOTED) return shown;
+  return `${shown.slice(0, MAX_QUOTED)}..." (cut; ${text.length} characters in all)`;
 }
 
 /**
@@ -97,21 +118,12 @@ export class ScopeError extends Error {
 
 /** The problems found so far. All are counted; only the first ones are kept. */
 class Problems {
-  readonly kept: string[] = [];
+  private readonly kept: string[] = [];
   private count = 0;
 
   push(problem: string): void {
     this.count++;
     if (this.kept.length < MAX_PROBLEMS) this.kept.push(problem);
-  }
-
-  /** The problems of a value that is used in this place too, as an anchor allows. */
-  repeat(where: string, found: Problems): void {
-    for (const problem of found.kept) {
-      if (this.kept.length >= MAX_PROBLEMS) break;
-      this.kept.push(where + problem);
-    }
-    this.count += found.count;
   }
 
   get any(): boolean {
@@ -210,35 +222,154 @@ export class Scope {
   }
 }
 
-/** A YAML mapping, and nothing else that happens to be an object: not a list, a date or a set. */
-function isMapping(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null) return false;
-  const prototype: unknown = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+/**
+ * What an unquoted word is to YAML when it is not a string: a truth value,
+ * nothing, a number or a date, in YAML 1.1 or in YAML 1.2 (rule 19). The
+ * file is read with no such types at all, so that every reader of either
+ * version gets the same file; a word that one of them would read as
+ * something else must be in quotes.
+ *
+ * The patterns are those of the two specifications as their readers apply
+ * them. An address such as 192.0.2.1 is a string to all of them.
+ */
+const YAML_READS: ReadonlyArray<readonly [reading: string, pattern: RegExp]> = [
+  ["a truth value", /^(?:y|Y|yes|Yes|YES|n|N|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF)$/],
+  ["an empty value", /^(?:~|null|Null|NULL)$/],
+  // Whole numbers. YAML 1.2: digits, 0o17, 0x1f. YAML 1.1: digits with underscores, 017, 0b101, 0x1f, 1:30.
+  ["a number", /^[-+]?[0-9]+$/],
+  ["a number", /^0o[0-7]+$/],
+  ["a number", /^[-+]?(?:0|[1-9][0-9_]*)$/],
+  ["a number", /^[-+]?0[0-7_]+$/],
+  ["a number", /^[-+]?0b[01_]+$/],
+  ["a number", /^[-+]?0x[0-9a-fA-F_]+$/],
+  ["a number", /^[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+$/],
+  // Numbers with a fraction or an exponent, first as YAML 1.2 has them, then as YAML 1.1 does.
+  ["a number", /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/],
+  ["a number", /^[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+][0-9]+)?$/],
+  ["a number", /^\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?$/],
+  ["a number", /^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*$/],
+  ["a number", /^[-+]?\.(?:inf|Inf|INF)$/],
+  ["a number", /^\.(?:nan|NaN|NAN)$/],
+  ["a date", /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/],
+  [
+    "a date",
+    /^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?$/,
+  ],
+];
+
+function yamlReading(word: string): string | null {
+  for (const [reading, pattern] of YAML_READS) if (pattern.test(word)) return reading;
+  return null;
 }
 
-function unknownKeys(
-  value: Record<string, unknown>,
-  allowed: readonly string[],
-  where: string,
-  problems: Problems,
-): void {
-  for (const key of Object.keys(value)) {
-    if (!allowed.includes(key)) {
-      problems.push(`${where}: unknown key ${quoted(key)}. Allowed: ${allowed.join(", ")}.`);
+/** How a value is written, for a message about one that is not what was asked for. */
+function written(node: unknown): string {
+  if (hasNoValue(node)) return "no value";
+  if (isSeq(node)) return "a list";
+  if (isMap(node)) return "a mapping";
+  if (!isScalar(node) || typeof node.source !== "string") return "a value of another kind";
+  return node.type === "PLAIN" ? visibleLine(node.source.slice(0, MAX_QUOTED)) : quoted(node.source);
+}
+
+/** True where a key stands with nothing after it. */
+function hasNoValue(node: unknown): boolean {
+  return node === null || node === undefined || (isScalar(node) && node.type === "PLAIN" && node.source === "");
+}
+
+/**
+ * Reads a value where the format expects a string: a name, an entry, a
+ * header value, the user agent. The answer is the string, or what is wrong
+ * with the value, to follow its place in a message.
+ */
+function readText(node: unknown): { text: string } | { wrong: string } {
+  if (hasNoValue(node)) return { wrong: "has no value." };
+  if (!isScalar(node) || typeof node.source !== "string") return { wrong: "must be a string." };
+  if (node.type === "PLAIN") {
+    const reading = yamlReading(node.source);
+    if (reading !== null) {
+      return {
+        wrong: `must be a string, and ${quoted(node.source)} without quotes is ${reading} to YAML. Put it in quotes.`,
+      };
     }
   }
+  return { text: node.source };
+}
+
+const ONE_LINE = "It is one line of printable ASCII characters, with tabs allowed inside.";
+
+/** Rule 16, for a header value and for the user agent. Null when the value is fine. */
+function lineProblem(text: string): string | null {
+  if (text.length === 0) return `is empty. ${ONE_LINE}`;
+  const other = /[^\x20-\x7E\t]/u.exec(text)?.[0];
+  if (other !== undefined) {
+    const code = other.codePointAt(0) ?? 0;
+    if (code === 0x0a || code === 0x0d) return `has a line break in it. ${ONE_LINE}`;
+    if (code < 0x20 || code === 0x7f) return `has a control character in it (${quoted(other)}). ${ONE_LINE}`;
+    return `has ${quoted(other)} in it, which is not an ASCII character. ${ONE_LINE}`;
+  }
+  if (/^[ \t]|[ \t]$/.test(text)) return `begins or ends with a space or a tab. ${ONE_LINE}`;
+  return null;
+}
+
+/** What counts as white space around a programme name (rule 22). None of it is above U+FFFF. */
+function isEdgeSpace(code: number): boolean {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    (code >= 0x1c && code <= 0x20) ||
+    code === 0x85 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function withoutEdgeSpace(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isEdgeSpace(text.charCodeAt(start))) start++;
+  while (end > start && isEdgeSpace(text.charCodeAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
+const A_NAME = "A name has 1 to 100 printable characters.";
+
+/** Rule 22, for a name without the white space around it. Null when the name is fine. */
+function nameProblem(name: string): string | null {
+  const length = [...name].length;
+  if (length === 0) return `is empty. ${A_NAME}`;
+  if (length > 100) return `is ${length} characters long. ${A_NAME}`;
+  // Printable: any character but controls, format characters, unassigned ones, and separators other than the space.
+  const other = /(?! )[\p{C}\p{Z}]/u.exec(name)?.[0];
+  if (other !== undefined) return `has a character in it that does not print (${quoted(other)}). ${A_NAME}`;
+  return null;
+}
+
+const RATE = /^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+const WHOLE = /^[1-9][0-9]*$/;
+
+/** Rule 20: a positive number in plain digits, without quotes. Null for anything else. */
+function readNumber(node: unknown, form: RegExp): number | null {
+  if (!isScalar(node) || node.type !== "PLAIN" || typeof node.source !== "string" || !form.test(node.source)) {
+    return null;
+  }
+  const value = Number(node.source);
+  return value > 0 ? Math.min(value, Number.MAX_VALUE) : null;
 }
 
 const NOT_AN_ADDRESS = "Entries are bare hosts, wildcards, IP addresses or ranges.";
 
 /**
  * Reads one include or exclude entry: a bare host, a wildcard, an IP address
- * or a CIDR range (rule 9). Nothing is trimmed or repaired; an entry that is
- * anything else is an error, and the answer is then what is wrong with it.
+ * or a CIDR range, in its plain form (rules 9, 10 and 18). Nothing is
+ * trimmed or repaired; an entry that is anything else is an error, and the
+ * answer is then what is wrong with it.
  */
-function readPattern(entry: unknown): Pattern | string {
-  if (typeof entry !== "string") return "each entry must be a string.";
+function readPattern(entry: string): Pattern | string {
   const fail = (reason: string): string => `${quoted(entry)} ${reason}`;
   if (entry.length === 0) return fail("is empty.");
   if (/\s/.test(entry)) return fail(`contains white space. ${NOT_AN_ADDRESS}`);
@@ -252,11 +383,21 @@ function readPattern(entry: unknown): Pattern | string {
   const slash = entry.indexOf("/");
   if (slash >= 0) {
     const result = parseCidr(entry);
-    if (result.ok) return { kind: "cidr", cidr: result.cidr };
-    // An IP address followed by a slash is a range that is wrong (rule 10). A name followed by one has a path.
-    return parseIp(entry.slice(0, slash)) !== null
-      ? fail(`is not a valid range: ${result.reason}.`)
-      : fail(`has a path. ${NOT_AN_ADDRESS}`);
+    if (result.ok) {
+      const { version, base, prefix } = result.cidr;
+      if (version === 6 && isMappedIPv6(base)) {
+        return fail(
+          `is a range of IPv4-mapped addresses. Write the IPv4 range, ${formatIPv4(base & 0xffffffffn)}/${prefix - 96}.`,
+        );
+      }
+      return { kind: "cidr", cidr: result.cidr };
+    }
+    // A name followed by a slash has a path. An IP address followed by one is a range that is wrong (rule 10).
+    if (parseIp(entry.slice(0, slash)) === null) return fail(`has a path. ${NOT_AN_ADDRESS}`);
+    if (parseIp(entry.slice(slash + 1)) !== null) {
+      return fail("has a netmask after the slash. Write the length of the prefix, as in 192.0.2.0/28.");
+    }
+    return fail(`is not a valid range: ${result.reason}.`);
   }
 
   let name = entry;
@@ -274,6 +415,10 @@ function readPattern(entry: unknown): Pattern | string {
   const address = parseIp(name);
   if (address !== null) {
     if (wildcard) return fail("puts a wildcard in front of an IP address.");
+    // An address with colons that comes out as IPv4 was written in its IPv4-mapped form (rule 18).
+    if (address.version === 4 && name.includes(":")) {
+      return fail(`is an IPv4-mapped IPv6 address. Write the IPv4 address, ${formatIPv4(address.value)}.`);
+    }
     return { kind: "ip", address };
   }
   if (name.includes(":")) return fail(`has a port, or is not a valid IPv6 address. ${NOT_AN_ADDRESS}`);
@@ -281,119 +426,196 @@ function readPattern(entry: unknown): Pattern | string {
   const canonical = canonicalHost(name);
   if (canonical === null) return fail("is not a valid host name.");
   if (canonical.kind === "ip") {
+    // "0x7f.1" and "3221225985" are addresses to the URL parser and to a resolver. As a name such an entry
+    // could match nothing, and an exclude written that way would exclude nothing.
     return fail("is an IP address in an unusual notation. Write IPv4 addresses as four decimal numbers.");
   }
   return wildcard ? { kind: "wildcard", suffix: canonical.name } : { kind: "host", host: canonical.name };
 }
 
+/** Where a node stands in the file, for a message. */
+function placeOf(node: unknown, lines: LineCounter): string {
+  const start = isNode(node) ? node.range?.[0] : undefined;
+  return start === undefined ? "" : ` at line ${lines.linePos(start).line}`;
+}
+
+interface Entry {
+  key: unknown;
+  value: unknown;
+}
+
 /**
- * What was read from a list or a request block, kept by the value itself. An
- * anchor lets a file use one value in many places; it is then read once, so
- * that a small file cannot ask for the work of a very large one.
+ * The keys of a mapping with their values, or null when the node is no
+ * mapping. A key that is not a plain or quoted word, a key that appears twice
+ * (rule 12) and, where the keys are fixed, a key that is not among them
+ * (rule 8) are problems.
  */
-interface Seen {
-  lists: WeakMap<object, { patterns: Pattern[]; found: Problems }>;
-  requests: WeakMap<object, { settings: RequestSettings; found: Problems }>;
+function readMap(
+  node: unknown,
+  where: string,
+  allowed: readonly string[] | null,
+  problems: Problems,
+  lines: LineCounter,
+): Map<string, Entry> | null {
+  if (!isMap(node)) return null;
+  const entries = new Map<string, Entry>();
+  for (const pair of node.items) {
+    const key: unknown = pair.key;
+    if (!isScalar(key) || typeof key.source !== "string") {
+      problems.push(`${where}: the key${placeOf(key, lines)} is not a word. Keys are names, not lists or mappings.`);
+      continue;
+    }
+    const name = key.source;
+    if (entries.has(name)) {
+      problems.push(`A key appears more than once in the same mapping: ${quoted(name)}${placeOf(key, lines)}.`);
+      continue;
+    }
+    entries.set(name, { key, value: pair.value });
+    if (allowed !== null && !allowed.includes(name)) {
+      problems.push(`${where}: unknown key ${quoted(name)}. Allowed: ${allowed.join(", ")}.`);
+    }
+  }
+  return entries;
 }
 
 /** include and exclude are lists of strings. A key with no value is an error, not an empty list (rule 11). */
-function readPatterns(value: unknown, where: string, required: boolean, problems: Problems, seen: Seen): Pattern[] {
-  if (value === undefined && !required) return [];
-  if (!Array.isArray(value)) {
-    problems.push(
-      value === undefined
-        ? `${where}: missing. It must be a list of strings.`
-        : value === null
-          ? `${where}: has no value. It must be a list of strings.`
-          : `${where}: must be a list of strings.`,
-    );
+function readPatterns(entry: Entry | undefined, where: string, required: boolean, problems: Problems): Pattern[] {
+  if (entry === undefined) {
+    if (required) problems.push(`${where}: missing. It must be a list of strings.`);
     return [];
   }
-  if (required && value.length === 0) {
+  if (hasNoValue(entry.value)) {
+    problems.push(`${where}: has no value. It must be a list of strings.`);
+    return [];
+  }
+  if (!isSeq(entry.value)) {
+    problems.push(`${where}: must be a list of strings.`);
+    return [];
+  }
+  if (required && entry.value.items.length === 0) {
     problems.push(`${where}: must list at least one entry.`);
     return [];
   }
-  let read = seen.lists.get(value);
-  if (read === undefined) {
-    const patterns: Pattern[] = [];
-    const found = new Problems();
-    value.forEach((entry: unknown, index) => {
-      const result = readPattern(entry);
-      if (typeof result === "string") found.push(`[${index}]: ${result}`);
-      else patterns.push(result);
-    });
-    read = { patterns, found };
-    seen.lists.set(value, read);
-  }
-  problems.repeat(where, read.found);
-  return read.patterns;
+  const patterns: Pattern[] = [];
+  entry.value.items.forEach((item: unknown, index) => {
+    const read = readText(item);
+    const result = "text" in read ? readPattern(read.text) : read.wrong;
+    if (typeof result === "string") problems.push(`${where}[${index}]: ${result}`);
+    else patterns.push(result);
+  });
+  return patterns;
 }
 
-function defaultRequest(): RequestSettings {
-  return {
+function readHeaders(entry: Entry, where: string, problems: Problems, lines: LineCounter): Record<string, string> {
+  // No prototype: any valid header name is then an ordinary key, "__proto__" and "constructor" included.
+  const headers = Object.create(null) as Record<string, string>;
+  const named = readMap(entry.value, where, null, problems, lines);
+  if (named === null) {
+    problems.push(
+      hasNoValue(entry.value)
+        ? `${where}: has no value. Leave the key out, or give it a mapping of header names to values.`
+        : `${where}: must be a mapping of header names to values.`,
+    );
+    return headers;
+  }
+  // Header names are compared without regard to case (rules 7, 13 and 17).
+  const spellings = new Map<string, string>();
+  for (const [name, { key, value }] of named) {
+    const lower = name.toLowerCase();
+    const reading = isScalar(key) && key.type === "PLAIN" ? yamlReading(name) : null;
+    const earlier = spellings.get(lower);
+    if (reading !== null) {
+      problems.push(`${where}: ${quoted(name)} without quotes is ${reading} to YAML. Put the header name in quotes.`);
+    } else if (SPOOFING_HEADERS.has(lower)) {
+      problems.push(`${where}: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`);
+    } else if (CLIENT_HEADERS.has(lower)) {
+      problems.push(
+        `${where}: ${quoted(name)} is refused because the HTTP client owns it, or it changes how the connection behaves.`,
+      );
+    } else if (!HEADER_NAME.test(name)) {
+      problems.push(`${where}: ${quoted(name)} is not a valid header name.`);
+    } else if (earlier !== undefined) {
+      problems.push(
+        `${where}: ${quoted(name)} and ${quoted(earlier)} are the same header. Names differ in more than case.`,
+      );
+    } else {
+      spellings.set(lower, name);
+      const read = readText(value);
+      const wrong = "text" in read ? lineProblem(read.text) : read.wrong;
+      if (wrong !== null) problems.push(`${where}: the value of ${quoted(name)} ${wrong}`);
+      else if ("text" in read) headers[name] = read.text;
+    }
+  }
+  return headers;
+}
+
+function readRequest(entry: Entry | undefined, where: string, problems: Problems, lines: LineCounter): RequestSettings {
+  const settings: RequestSettings = {
     userAgent: null,
-    // No prototype: any valid header name is then an ordinary key, "__proto__" and "constructor" included.
     headers: Object.create(null) as Record<string, string>,
     requestsPerSecond: DEFAULT_REQUESTS_PER_SECOND,
     concurrency: DEFAULT_CONCURRENCY,
   };
-}
+  if (entry === undefined) return settings;
+  const block = readMap(entry.value, where, ["user_agent", "headers", "rate_limit"], problems, lines);
+  if (block === null) {
+    // A key with nothing after it is not an empty block (rule 21).
+    problems.push(
+      hasNoValue(entry.value)
+        ? `${where}: has no value. Leave the key out, or give it a mapping.`
+        : `${where}: must be a mapping.`,
+    );
+    return settings;
+  }
 
-/** Reads the request block of a programme. Problems are written from the block inwards, without its place. */
-function readRequestBlock(value: Record<string, unknown>, found: Problems): RequestSettings {
-  const settings = defaultRequest();
-  unknownKeys(value, ["user_agent", "headers", "rate_limit"], "", found);
-
-  const userAgent = value["user_agent"];
+  const userAgent = block.get("user_agent");
   if (userAgent !== undefined) {
-    if (typeof userAgent !== "string") found.push(".user_agent: must be a string.");
-    else settings.userAgent = userAgent;
+    const read = readText(userAgent.value);
+    const wrong = "text" in read ? lineProblem(read.text) : read.wrong;
+    if (wrong !== null) problems.push(`${where}.user_agent: ${wrong}`);
+    else if ("text" in read) settings.userAgent = read.text;
   }
 
-  const headers = value["headers"];
-  if (headers !== undefined) {
-    if (!isMapping(headers)) {
-      found.push(".headers: must be a mapping of header names to values.");
-    } else {
-      for (const [name, headerValue] of Object.entries(headers)) {
-        // Header names are compared without regard to case.
-        const lower = name.toLowerCase();
-        if (SPOOFING_HEADERS.has(lower)) {
-          found.push(`.headers: ${quoted(name)} is refused because it spoofs the origin or identity of a request.`);
-        } else if (CLIENT_HEADERS.has(lower)) {
-          found.push(`.headers: ${quoted(name)} is refused because the HTTP client sets it itself.`);
-        } else if (!HEADER_NAME.test(name)) {
-          found.push(`.headers: ${quoted(name)} is not a valid header name.`);
-        } else if (typeof headerValue !== "string") {
-          found.push(`.headers: the value of ${quoted(name)} must be a string. Put it in quotes.`);
-        } else {
-          settings.headers[name] = headerValue;
-        }
-      }
-    }
-  }
+  const headers = block.get("headers");
+  if (headers !== undefined) settings.headers = readHeaders(headers, `${where}.headers`, problems, lines);
 
-  const rateLimit = value["rate_limit"];
+  const rateLimit = block.get("rate_limit");
   if (rateLimit !== undefined) {
-    if (!isMapping(rateLimit)) {
-      found.push(".rate_limit: must be a mapping.");
+    const limits = readMap(
+      rateLimit.value,
+      `${where}.rate_limit`,
+      ["requests_per_second", "concurrency"],
+      problems,
+      lines,
+    );
+    if (limits === null) {
+      problems.push(
+        hasNoValue(rateLimit.value)
+          ? `${where}.rate_limit: has no value. Leave the key out, or give it a mapping.`
+          : `${where}.rate_limit: must be a mapping.`,
+      );
     } else {
-      unknownKeys(rateLimit, ["requests_per_second", "concurrency"], ".rate_limit", found);
-      // A rate may be fractional; the number of requests in flight may not (rule 14).
-      const rate = rateLimit["requests_per_second"];
+      // A rate may have a fraction; the number of requests in flight may not (rules 14 and 20).
+      const rate = limits.get("requests_per_second");
       if (rate !== undefined) {
-        if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
-          found.push(".rate_limit.requests_per_second: must be a positive number.");
+        const value = readNumber(rate.value, RATE);
+        if (value === null) {
+          problems.push(
+            `${where}.rate_limit.requests_per_second: must be a positive number in plain digits without quotes, such as 2 or 0.5.`,
+          );
         } else {
-          settings.requestsPerSecond = rate;
+          settings.requestsPerSecond = value;
         }
       }
-      const concurrency = rateLimit["concurrency"];
+      const concurrency = limits.get("concurrency");
       if (concurrency !== undefined) {
-        if (typeof concurrency !== "number" || !Number.isInteger(concurrency) || concurrency <= 0) {
-          found.push(".rate_limit.concurrency: must be a positive whole number.");
+        const value = readNumber(concurrency.value, WHOLE);
+        if (value === null) {
+          problems.push(
+            `${where}.rate_limit.concurrency: must be a positive whole number in plain digits without quotes, such as 4.`,
+          );
         } else {
-          settings.concurrency = concurrency;
+          settings.concurrency = value;
         }
       }
     }
@@ -401,85 +623,68 @@ function readRequestBlock(value: Record<string, unknown>, found: Problems): Requ
   return settings;
 }
 
-function readRequest(value: unknown, where: string, problems: Problems, seen: Seen): RequestSettings {
-  if (value === undefined) return defaultRequest();
-  if (!isMapping(value)) {
-    problems.push(`${where}: must be a mapping.`);
-    return defaultRequest();
-  }
-  let read = seen.requests.get(value);
-  if (read === undefined) {
-    const found = new Problems();
-    read = { settings: readRequestBlock(value, found), found };
-    seen.requests.set(value, read);
-  }
-  problems.repeat(where, read.found);
-  return read.settings;
+/**
+ * Rule 21: anchors, aliases, tags and merge keys are YAML that this format
+ * does not use. Each use is a problem, with its line.
+ */
+function yamlExtras(document: Document, lines: LineCounter): Problems {
+  const problems = new Problems();
+  const short = (text: string): string => visibleLine(text.length > 60 ? `${text.slice(0, 60)}...` : text);
+  visit(document, (_index, node) => {
+    if (isAlias(node)) {
+      problems.push(
+        `An alias (*${short(node.source)})${placeOf(node, lines)}. Aliases are not read. If this is an entry that starts with "*", put it in quotes.`,
+      );
+      return;
+    }
+    if (!isNode(node)) return;
+    if (node.anchor !== undefined) {
+      problems.push(
+        `An anchor (&${short(node.anchor)})${placeOf(node, lines)}. Anchors are not read; write a value out where it is used.`,
+      );
+    }
+    if (node.tag !== undefined) {
+      problems.push(`A tag (${short(node.tag)})${placeOf(node, lines)}. Tags are not read; take it out.`);
+    }
+    if (isMap(node)) {
+      for (const pair of node.items) {
+        const key: unknown = pair.key;
+        if (isScalar(key) && key.type === "PLAIN" && key.source === "<<") {
+          problems.push(`A merge key (<<)${placeOf(key, lines)}. Merge keys are not read; write the keys out.`);
+        }
+      }
+    }
+  });
+  return problems;
 }
 
 /**
- * What is checked on the YAML document itself, before it is turned into data.
- *
- * Every key of every mapping must be a string, and no mapping may have a key
- * twice (rule 12). A number or a truth value used as a key would otherwise be
- * turned into text without a word, and two keys that are different in YAML
- * (1 and "1") would become one. The YAML reader can look for double keys by
- * itself, but it compares each key with all the keys before it, which takes
- * minutes for a mapping of a hundred thousand keys.
- *
- * Anchors are counted as well, see MAX_ALIAS_USES.
+ * The %YAML lines in front of the document, as the YAML reader itself sees
+ * them. YAML allows one, and this tool reads version 1 of YAML, any 1.x.
  */
-function readStructure(document: Document, lines: LineCounter): { problems: Problems; anchors: number } {
-  const problems = new Problems();
-  let anchors = 0;
-  const place = (node: unknown): string => {
-    const start = isNode(node) ? node.range?.[0] : undefined;
-    return start === undefined ? "" : ` at line ${lines.linePos(start).line}`;
-  };
-  visit(document, (_index, node) => {
-    if (isAlias(node) || (isNode(node) && node.anchor !== undefined)) anchors++;
-    if (!isMap(node)) return;
-    const names = new Set<string>();
-    for (const pair of node.items) {
-      const key: unknown = pair.key;
-      if (isScalar(key) && typeof key.value === "string") {
-        if (names.has(key.value)) {
-          problems.push(`A key appears more than once in the same mapping: ${quoted(key.value)}${place(key)}.`);
-        }
-        names.add(key.value);
-        continue;
-      }
-      const written = isScalar(key) ? (key.source ?? "") : "";
-      problems.push(
-        written.length > 0
-          ? `Keys must be strings, and ${written.slice(0, MAX_QUOTED)}${place(key)} is not one. Put it in quotes if it is meant as a name.`
-          : `Keys must be strings, and the key${place(key)} is not one.`,
-      );
-    }
-  });
-  return { problems, anchors };
+function directiveProblem(text: string): string | null {
+  let seen = 0;
+  for (const token of new Lexer().lex(text)) {
+    const type = CST.tokenType(token);
+    if (type === "byte-order-mark" || type === "space" || type === "newline" || type === "comment") continue;
+    if (type !== "directive-line") break;
+    const version = /^%YAML[ \t]+([0-9]+)\.[0-9]+[ \t]*(?:#.*)?$/.exec(token);
+    // A %YAML line that is not of this form is a mistake that the YAML reader has reported already.
+    if (version === null) continue;
+    seen++;
+    if (seen > 1) return "The file has more than one %YAML line. YAML allows one.";
+    if (version[1] !== "1")
+      return "The file asks for a version of YAML that this tool does not read. It reads 1.1 and 1.2.";
+  }
+  return null;
 }
 
-/** The first line of a message of the YAML reader. The lines after it only show the place in the file again. */
+/** The first line of a message of the YAML reader. */
 function firstLine(message: string): string {
   return (message.split("\n")[0] ?? message).replace(/:$/, "");
 }
 
-/**
- * How often a file may set and use anchors, and how often they may be
- * repeated in all, counting a repeat inside a repeat as many times as it
- * comes out. The YAML reader stops at 100 repeats by itself, which a long
- * file with one shared block can reach. Ten thousand is above any file a
- * person writes. It still stops a file that grows without end, and it keeps
- * the YAML reader, which looks up every use of an anchor from the start of
- * the file, within about a second.
- */
-const MAX_ALIAS_USES = 10_000;
-
-/** The longest file that is read, in characters. A scope file is some thousands of lines at most. */
-const MAX_SCOPE_LENGTH = 4 * 1024 * 1024;
-
-const ALIAS_HINT = ' Put entries that start with "*" in quotes.';
+const TOO_DEEP = "The file is nested too deeply to be read.";
 
 /**
  * What the YAML reader found, with its place. The reader can add the place
@@ -487,11 +692,6 @@ const ALIAS_HINT = ' Put entries that start with "*" in quotes.';
  * line each time, which takes minutes when thousands of mistakes stand on one
  * long line. Here the place is added to the messages that are shown.
  */
-function atPlace(found: { message: string; pos: [number, number] }, lines: LineCounter): string {
-  const { line, col } = lines.linePos(found.pos[0]);
-  return `${firstLine(found.message)} at line ${line}, column ${col}`;
-}
-
 function describeYamlError(
   error: { code: string; message: string; pos: [number, number] },
   lines: LineCounter,
@@ -500,30 +700,23 @@ function describeYamlError(
     return "The file holds more than one YAML document. A scope file is a single document.";
   }
   if (error.message.includes("call stack")) return TOO_DEEP;
-  const hint = error.code === "BAD_ALIAS" ? ALIAS_HINT : "";
-  return `The file is not valid YAML: ${atPlace(error, lines)}.${hint}`;
-}
-
-/** How many %YAML lines stand in front of the document. YAML allows one. */
-function yamlLines(text: string): number {
-  let count = 0;
-  const lines = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split(/\r\n|\r|\n/);
-  for (const line of lines) {
-    if (/^---(?:\s|$)/.test(line)) break;
-    if (/^%YAML(?:\s|$)/.test(line)) count++;
-  }
-  return count;
+  const { line, col } = lines.linePos(error.pos[0]);
+  const hint = error.code === "BAD_ALIAS" ? ' Put entries that start with "*" in quotes.' : "";
+  return `The file is not valid YAML: ${firstLine(error.message)} at line ${line}, column ${col}.${hint}`;
 }
 
 /**
  * Parses and validates a scope file. The problems are collected and reported
  * together. The reader refuses what the shared reference refuses and repairs
- * nothing: unknown keys, duplicate keys, keys with no value and values of the
- * wrong type are errors at every level, so that a typo cannot silently change
- * what is in scope, and so that a file means the same to both tools.
+ * nothing, so that a typo cannot silently change what is in scope and a file
+ * means the same to both tools.
  *
- * Whatever the text, the answer is a scope or a ScopeError, at a cost that
- * grows with the size of the file and not faster.
+ * The file is read without the types that YAML gives to unquoted words:
+ * every value arrives as it is written, with the way it is written. A number
+ * is then a number only in the form the reference allows, and a string is
+ * a string only when no version of YAML would read it as something else.
+ *
+ * Whatever the text, the answer is a scope or a ScopeError.
  */
 export function parseScope(text: string): Scope {
   try {
@@ -535,95 +728,107 @@ export function parseScope(text: string): Scope {
   }
 }
 
-const TOO_DEEP = "The file is nested too deeply to be read.";
+/** The same for the bytes of a file: at most 1 MiB of UTF-8 (rule 22). */
+export function parseScopeBytes(bytes: Uint8Array): Scope {
+  if (bytes.byteLength > MAX_SCOPE_BYTES) throw new ScopeError([tooLong(bytes.byteLength)]);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new ScopeError([NOT_UTF8]);
+  }
+  return parseScope(text);
+}
+
+const NOT_UTF8 = "The file is not UTF-8 text.";
+
+export function tooLong(bytes: number): string {
+  return `The file is ${bytes} bytes long. A scope file has at most ${MAX_SCOPE_BYTES} bytes (1 MiB).`;
+}
 
 function readScope(text: string): Scope {
-  if (text.length > MAX_SCOPE_LENGTH) {
-    throw new ScopeError([
-      `The file is ${text.length} characters long. This tool reads scope files of up to ${MAX_SCOPE_LENGTH} characters.`,
-    ]);
-  }
+  // A character takes one to three bytes here, or four for a pair of two, so the cheap test comes first.
+  if (text.length > MAX_SCOPE_BYTES) throw new ScopeError([tooLong(Buffer.byteLength(text, "utf8"))]);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > MAX_SCOPE_BYTES) throw new ScopeError([tooLong(bytes)]);
+  // Half of a surrogate pair on its own cannot be written as UTF-8.
+  if (/\p{Cs}/u.test(text)) throw new ScopeError([NOT_UTF8]);
+
   const lines = new LineCounter();
-  // Double keys are looked for in readStructure, which says why the YAML reader is not asked to.
-  const document = parseDocument(text, { uniqueKeys: false, strict: true, prettyErrors: false, lineCounter: lines });
+  const document = parseDocument(text, {
+    // No types for unquoted words, no merge keys, and nothing that the reader here does better itself:
+    // double keys are found in readMap, and the place of a mistake is added in describeYamlError.
+    schema: "failsafe",
+    merge: false,
+    uniqueKeys: false,
+    strict: true,
+    prettyErrors: false,
+    lineCounter: lines,
+  });
   if (document.errors.length > 0) {
     const shown = document.errors.slice(0, MAX_PROBLEMS).map((error) => describeYamlError(error, lines));
     // The YAML reader says some things once for every level it had to give up on.
     throw new ScopeError([...new Set(shown)], Math.max(0, document.errors.length - MAX_PROBLEMS));
   }
-  // One reading for every file: YAML 1.2. A "%YAML 1.1" line would make "yes" a truth value and "1:30" ninety.
-  const asked = document.directives?.yaml;
-  if (asked?.explicit === true && asked.version !== "1.2") {
-    throw new ScopeError([
-      `The file asks to be read as YAML ${asked.version}. This tool reads YAML 1.2; take the %YAML line out.`,
-    ]);
-  }
-  if (yamlLines(text) > 1) {
-    throw new ScopeError(["The file has more than one %YAML line. YAML allows one, and this tool reads YAML 1.2."]);
-  }
-  // What the YAML reader only warns about (a tag or a directive it does not know) is not guessed at either.
-  if (document.warnings.length > 0) {
-    throw new ScopeError(
-      document.warnings
-        .slice(0, MAX_PROBLEMS)
-        .map((warning) => `The file has something this tool does not read: ${atPlace(warning, lines)}.`),
-      Math.max(0, document.warnings.length - MAX_PROBLEMS),
-    );
-  }
-  const structure = readStructure(document, lines);
-  if (structure.problems.any) throw structure.problems.error();
-  const tooManyAnchors = [
-    `The file sets and uses anchors more than ${MAX_ALIAS_USES} times in all. Write the repeated values out.`,
-  ];
-  if (structure.anchors > MAX_ALIAS_USES) throw new ScopeError(tooManyAnchors);
-  let data: unknown;
-  try {
-    data = document.toJS({ maxAliasCount: MAX_ALIAS_USES });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.startsWith("Excessive alias count")) throw new ScopeError(tooManyAnchors);
-    // An unquoted "*.example.com" is read by YAML as a reference to an anchor that does not exist.
-    const hint = message.startsWith("Unresolved alias") ? ALIAS_HINT : "";
-    throw new ScopeError([`The file is not valid YAML: ${firstLine(message)}.${hint}`]);
-  }
-  const problems = new Problems();
-  if (!isMapping(data))
-    throw new ScopeError(["The scope file must be a mapping with the keys version and programmes."]);
-  unknownKeys(data, ["version", "programmes"], "top level", problems);
+  const directive = directiveProblem(text);
+  if (directive !== null) throw new ScopeError([directive]);
+  const extras = yamlExtras(document, lines);
+  if (extras.any) throw extras.error();
 
-  if (data["version"] === undefined) {
+  const problems = new Problems();
+  const top = readMap(document.contents, "top level", ["version", "programmes"], problems, lines);
+  if (top === null) throw new ScopeError(["The scope file must be a mapping with the keys version and programmes."]);
+
+  // Rule 20: the version is the plain number 1.
+  const version = top.get("version");
+  if (version === undefined) {
     problems.push("version: missing. This tool reads version 1.");
-  } else if (data["version"] !== 1) {
-    problems.push(`version: ${described(data["version"])} is not supported. This tool reads version 1.`);
+  } else if (!(isScalar(version.value) && version.value.type === "PLAIN" && version.value.source === "1")) {
+    problems.push(
+      `version: ${written(version.value)} is not supported. This tool reads version 1, written as the plain number 1.`,
+    );
   }
 
   const programmes: Programme[] = [];
   const firstUse = new Map<string, number>();
-  const seen: Seen = { lists: new WeakMap(), requests: new WeakMap() };
-  const list = data["programmes"];
-  if (!Array.isArray(list) || list.length === 0) {
+  const list = top.get("programmes");
+  if (list === undefined || !isSeq(list.value) || list.value.items.length === 0) {
     problems.push("programmes: must list at least one programme.");
   } else {
-    list.forEach((entry: unknown, index) => {
+    list.value.items.forEach((item: unknown, index) => {
       const where = `programmes[${index}]`;
-      if (!isMapping(entry)) {
+      const entry = readMap(item, where, ["name", "include", "exclude", "request"], problems, lines);
+      if (entry === null) {
         problems.push(`${where}: must be a mapping.`);
         return;
       }
-      unknownKeys(entry, ["name", "include", "exclude", "request"], where, problems);
-      const name = entry["name"];
-      if (typeof name !== "string" || name.trim().length === 0) {
-        problems.push(`${where}.name: must be a non-empty string.`);
+      // Rule 22: the name without the white space around it, which is also how two names are compared.
+      let name = "";
+      const named = entry.get("name");
+      if (named === undefined) {
+        problems.push(`${where}.name: missing. ${A_NAME}`);
       } else {
-        // Output is labelled with the programme name, so two programmes cannot share one (rule 12).
-        const first = firstUse.get(name);
-        if (first === undefined) firstUse.set(name, index);
-        else problems.push(`${where}.name: ${quoted(name)} is already the name of programmes[${first}].`);
+        const read = readText(named.value);
+        if ("wrong" in read) {
+          problems.push(`${where}.name: ${read.wrong}`);
+        } else {
+          const trimmed = withoutEdgeSpace(read.text);
+          const wrong = nameProblem(trimmed);
+          const first = firstUse.get(trimmed);
+          if (wrong !== null) {
+            problems.push(`${where}.name: ${wrong}`);
+          } else if (first !== undefined) {
+            problems.push(`${where}.name: ${quoted(trimmed)} is already the name of programmes[${first}].`);
+          } else {
+            firstUse.set(trimmed, index);
+            name = trimmed;
+          }
+        }
       }
-      const include = readPatterns(entry["include"], `${where}.include`, true, problems, seen);
-      const exclude = readPatterns(entry["exclude"], `${where}.exclude`, false, problems, seen);
-      const request = readRequest(entry["request"], `${where}.request`, problems, seen);
-      programmes.push({ name: typeof name === "string" ? name : "", include, exclude, request });
+      const include = readPatterns(entry.get("include"), `${where}.include`, true, problems);
+      const exclude = readPatterns(entry.get("exclude"), `${where}.exclude`, false, problems);
+      const request = readRequest(entry.get("request"), `${where}.request`, problems, lines);
+      programmes.push({ name, include, exclude, request });
     });
   }
 

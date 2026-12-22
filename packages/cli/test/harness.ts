@@ -18,7 +18,7 @@ export interface CliRun {
 
 export interface CliSetup {
   /** Files to create in the working directory before the run. */
-  files?: Record<string, string>;
+  files?: Record<string, string | Uint8Array>;
   stdin?: string;
   network?: FakeNetwork;
   fetch?: typeof fetch;

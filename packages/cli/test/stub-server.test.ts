@@ -148,32 +148,49 @@ describe("against a local stub server, with real requests", () => {
     expect(report.findings.sourceMaps[0]?.map?.sourcesWithContent).toBe(1);
   });
 
-  test("a header the HTTP client owns means nothing is sent, and the report says why", async () => {
+  test("a header that the rules refuse stops the run before anything is sent", async () => {
     for (const [name, value] of [
       ["Keep-Alive", "timeout=5"],
       ["Upgrade", "websocket"],
       ["Expect", "100-continue"],
-      ["Sec-Fetch-Mode", "navigate"],
     ] as const) {
       const before = inScope.requests.length;
-      const base = `http://127.0.0.1:${inScope.port}`;
-      const run = await cli(["--scope", "scope.yaml", `${base}/app.js`, `${base}/hop`, "-q"], {
+      const run = await cli(["--scope", "scope.yaml", `http://127.0.0.1:${inScope.port}/app.js`, "-q"], {
         fetch: globalThis.fetch,
         files: {
           "scope.yaml": SCOPE.replace('{ "X-Research": "stub" }', `{ "X-Research": "stub", "${name}": "${value}" }`),
         },
       });
+      expect(run.code, name).toBe(3);
+      expect(run.stderr, name).toContain(`"${name}" is refused because the HTTP client owns it`);
+      expect(run.stdout, name).toBe("");
       expect(inScope.requests.length, name).toBe(before);
-      const failed = (JSON.parse(run.stdout) as Report).network?.failed ?? [];
-      expect(failed.map((item) => [item.url.replace(base, ""), item.reason, item.detail])).toEqual(
-        ["/app.js", "/hop"].map((path) => [
-          path,
-          "network-error",
-          `Not requested: the request headers of programme "local-stub" cannot be sent. "${name}" is a header the HTTP client sets, drops or refuses by itself.`,
-        ]),
-      );
-      expect(run.code, name).toBe(4);
     }
+  });
+
+  test("a header that Node would overwrite means nothing is sent, and the report says why", async () => {
+    // No rule refuses Sec-Fetch-Mode, so the file loads. The request function would send its own value.
+    const before = inScope.requests.length;
+    const base = `http://127.0.0.1:${inScope.port}`;
+    const run = await cli(["--scope", "scope.yaml", `${base}/app.js`, `${base}/hop`, "-q"], {
+      fetch: globalThis.fetch,
+      files: {
+        "scope.yaml": SCOPE.replace(
+          '{ "X-Research": "stub" }',
+          '{ "X-Research": "stub", "Sec-Fetch-Mode": "navigate" }',
+        ),
+      },
+    });
+    expect(inScope.requests.length).toBe(before);
+    const failed = (JSON.parse(run.stdout) as Report).network?.failed ?? [];
+    expect(failed.map((item) => [item.url.replace(base, ""), item.reason, item.detail])).toEqual(
+      ["/app.js", "/hop"].map((path) => [
+        path,
+        "network-error",
+        'Not requested: the request headers of programme "local-stub" cannot be sent. "Sec-Fetch-Mode" is a header the HTTP client sets, drops or refuses by itself.',
+      ]),
+    );
+    expect(run.code).toBe(4);
   });
 
   test("when the real request function turns a request down over a header, that is recognised and nothing was sent", async () => {
@@ -200,14 +217,14 @@ describe("against a local stub server, with real requests", () => {
     }
   });
 
-  test("the headers of the scope file arrive once each, with the later one of two that differ only by case", async () => {
+  test("the headers of the scope file arrive once each, and one of them can replace a header of the tool", async () => {
     const before = inScope.requests.length;
     const run = await cli(["--scope", "scope.yaml", `http://127.0.0.1:${inScope.port}/hop`, "-q"], {
       fetch: globalThis.fetch,
       files: {
         "scope.yaml": SCOPE.replace(
           '{ "X-Research": "stub" }',
-          '{ "X-Research": "stub", "x-research": "later", "ACCEPT": "text/javascript", "constructor": "c" }',
+          '{ "X-Research": "stub; team=red", "ACCEPT": "text/javascript", "constructor": "c" }',
         ),
       },
     });
@@ -216,7 +233,7 @@ describe("against a local stub server, with real requests", () => {
     expect(received.map((request) => request.url)).toEqual(["/hop", "/app.js", "/app.js.map"]);
     for (const request of received) {
       expect(request.headers["user-agent"]).toBe("stub-test/1.0");
-      expect(request.headers["x-research"]).toBe("later");
+      expect(request.headers["x-research"]).toBe("stub; team=red");
       expect(request.headers["accept"]).toBe("text/javascript");
       expect(request.headers["constructor"]).toBe("c");
       expect(request.headers["host"]).toBe(`127.0.0.1:${inScope.port}`);

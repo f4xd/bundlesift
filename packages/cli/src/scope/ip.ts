@@ -64,13 +64,23 @@ export function parseIPv6(input: string): bigint | null {
 
 const V4_MAPPED_PREFIX = 0xffffn;
 
+/** True for an IPv6 address of the form ::ffff:a.b.c.d, which stands for an IPv4 address. */
+export function isMappedIPv6(value: bigint): boolean {
+  return value >> 32n === V4_MAPPED_PREFIX;
+}
+
+/** An IPv4 address as four decimal numbers. */
+export function formatIPv4(value: bigint): string {
+  return [24n, 16n, 8n, 0n].map((shift) => Number((value >> shift) & 0xffn)).join(".");
+}
+
 /** Reads an IP literal. An IPv4-mapped IPv6 address is returned as the IPv4 address it stands for. */
 export function parseIp(text: string): IpAddress | null {
   const v4 = parseIPv4(text);
   if (v4 !== null) return { version: 4, value: v4 };
   const v6 = parseIPv6(text);
   if (v6 === null) return null;
-  if (v6 >> 32n === V4_MAPPED_PREFIX) return { version: 4, value: v6 & 0xffffffffn };
+  if (isMappedIPv6(v6)) return { version: 4, value: v6 & 0xffffffffn };
   return { version: 6, value: v6 };
 }
 
@@ -98,11 +108,6 @@ export function parseCidr(text: string): CidrResult {
   const hostBits = BigInt(bits - prefix);
   if (hostBits > 0n && (base & ((1n << hostBits) - 1n)) !== 0n) {
     return { ok: false, reason: "the address has bits set beyond the prefix length" };
-  }
-  // A range of IPv4-mapped addresses is the IPv4 range it stands for, as a single mapped address is.
-  // Left as an IPv6 range it could match nothing, and an exclude written that way would exclude nothing.
-  if (version === 6 && prefix >= 96 && base >> 32n === V4_MAPPED_PREFIX) {
-    return { ok: true, cidr: { version: 4, base: base & 0xffffffffn, prefix: prefix - 96 } };
   }
   return { ok: true, cidr: { version, base, prefix } };
 }

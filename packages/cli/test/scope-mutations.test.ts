@@ -1,16 +1,18 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { expect, test } from "vitest";
-import { parse } from "yaml";
+import { isAlias, isNode, parse, parseDocument, visit } from "yaml";
 import { parseScope, ScopeError, type Scope } from "../src/scope/scope.ts";
 
 /**
  * The reader against text nobody wrote on purpose: the shared files with a
  * few random changes each. Whatever the text, the answer is a scope or a
  * list of problems. When a text loads, the rules of the reference are checked
- * on it a second time, by a plain reading of the data that shares no code
- * with the reader. The changes come from a generator with a fixed seed, so
- * every run sees the same texts.
+ * on it a second time, by a plain reading that shares no code with the
+ * reader: the file is read twice with the types of YAML, once as YAML 1.1
+ * and once as YAML 1.2, and the two readings must agree with each other,
+ * with the rules and with the scope. The changes come from a generator with
+ * a fixed seed, so every run sees the same texts.
  */
 const cases = JSON.parse(readFileSync(new URL("./fixtures/scope-cases.json", import.meta.url), "utf8")) as {
   scope: string;
@@ -44,25 +46,41 @@ const PIECES = [
 /** Whole values, right and wrong, put in the place of a quoted value. */
 const VALUES = [
   ...["example.net", "*.example.net", "EXAMPLE.net.", "198.51.100.0/24", "203.0.113.9", "2001:db8:1::/48"],
-  ...["::ffff:203.0.113.9", "::ffff:203.0.113.0/120", "localhost", "a_b.example.net"],
-  ...["198.51.100.1/24", "198.51.100.0/33", "2001:db8::1/32", "example.net:8443", "https://example.net"],
-  ...[" example.net", "example.net ", "exa mple.net", "user@example.net", "example.net/app", "a.*.example.net"],
-  ...["*", "*example.net", "[2001:db8::1]", "example.net\\0", "", "0x7f.1", "-bad-.example.net"],
-  ...["X-Real-IP", "Connection", "Transfer-Encoding", "Via", "x forwarded", "handle", "7"],
+  ...["localhost", "a_b.example.net", "::1", "::/0", "handle", "tool/2.0 (+contact)", "a\\tb", "Example programme"],
+  ...["::ffff:203.0.113.9", "::ffff:203.0.113.0/120", "198.51.100.1/24", "198.51.100.0/33", "2001:db8::1/32"],
+  ...["example.net:8443", "https://example.net", " example.net", "example.net ", "exa mple.net", "user@example.net"],
+  ...["example.net/app", "a.*.example.net", "*", "*example.net", "[2001:db8::1]", "example.net\\0", "", "0x7f.1"],
+  ...["-bad-.example.net", "192.0.2.0/255.255.255.0", "*.192.0.2.1", "caf\\xE9", "a\\nb", " a", "a ", "x\\x07"],
+  ...["X-Real-IP", "Connection", "Transfer-Encoding", "Via", "Keep-Alive", "TE", "x-research", "x forwarded", "7"],
 ];
 
-/** Whole values put in the place of a number or of a word that follows a colon. */
-const SCALARS = ["1", "2", "4", "0", "-1", "0.5", "2.5", "4.0", "true", "~", '"2"', ".inf", "[1]", "{}", "a", ""];
+/** Whole values put in the place of a number or of a word without quotes. */
+const SCALARS = [
+  ...["1", "2", "4", "0", "-1", "0.5", "2.5", "4.0", "1.0", "010", "1e1", "+2", "0x4", "1_0", "1:30", ".inf"],
+  ...["true", "yes", "no", "on", "null", "~", "2026-01-01", '"2"', '"a"', "[1]", "{}", "a", "word", "example.org", ""],
+];
 
 const KEYS = ["version", "programmes", "name", "include", "exclude", "request", "user_agent", "headers", "rate_limit"];
-const MORE_KEYS = ["requests_per_second", "concurrency", "excludes", "programme", "timeout", "Host", "X-Forwarded-For"];
+const MORE_KEYS = [
+  "requests_per_second",
+  "concurrency",
+  "excludes",
+  "programme",
+  "timeout",
+  "Host",
+  "X-Forwarded-For",
+  "<<",
+];
 
 const REFUSED_HEADERS = [
   ...["x-forwarded-for", "x-forwarded-host", "x-real-ip", "x-originating-ip", "x-client-ip", "x-remote-ip"],
   ...["x-remote-addr", "forwarded", "true-client-ip", "cf-connecting-ip", "via"],
-  ...["host", "content-length", "transfer-encoding", "connection"],
+  ...["host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer"],
+  ...["expect", "proxy-authorization", "proxy-connection"],
 ];
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+/** Rule 16: printable ASCII with tabs inside, nothing blank at either end, not empty. */
+const ONE_LINE = /^[!-~](?:[ -~\t]*[!-~])?$/;
 
 /** A small generator of numbers from 0 up to 1, the same on every run. */
 function generator(seed: number): () => number {
@@ -98,17 +116,20 @@ function addressNumber(text: string, family: number): bigint | null {
   }
 }
 
-/** Rules 2, 9 and 10 for one include or exclude entry, read literally. */
+/** Rules 2, 9, 10 and 18 for one include or exclude entry, read literally. */
 function entryProblems(entry: unknown): string[] {
   if (typeof entry !== "string") return ["an entry is not a string"];
   if (entry === "" || /\s/.test(entry) || /\p{Cc}/u.test(entry)) return ["an entry is empty or has white space"];
   if (entry.includes("://")) return ["an entry has a scheme"];
   if (entry.includes("@")) return ["an entry has credentials"];
+  if (entry.includes("[") || entry.includes("]")) return ["an entry has brackets"];
   const slash = entry.indexOf("/");
+  const address = slash >= 0 ? entry.slice(0, slash) : entry;
+  const family = isIP(address);
+  // The mapped form of an IPv4 address: 80 bits of zero, 16 bits of one, then the address.
+  if (family === 6 && (addressNumber(address, 6) ?? 0n) >> 32n === 0xffffn) return ["an entry is IPv4-mapped"];
   if (slash >= 0) {
-    const address = entry.slice(0, slash);
     const prefix = entry.slice(slash + 1);
-    const family = isIP(address);
     const bits = family === 4 ? 32 : 128;
     if (family === 0 || !/^\d+$/.test(prefix) || Number(prefix) > bits) return ["an entry has a path"];
     const number = addressNumber(address, family);
@@ -116,10 +137,19 @@ function entryProblems(entry: unknown): string[] {
     if (number === null || (number & ((1n << hostBits) - 1n)) !== 0n) return ["a range has host bits set"];
     return [];
   }
-  if (isIP(entry) !== 0) return [];
+  if (family !== 0) return [];
   if (entry.includes(":")) return ["an entry has a port"];
-  if ((entry.startsWith("*.") ? entry.slice(2) : entry).includes("*")) return ["a wildcard is in the wrong place"];
+  const name = entry.startsWith("*.") ? entry.slice(2) : entry;
+  if (name.includes("*")) return ["a wildcard is in the wrong place"];
+  if (isIP(name) !== 0) return ["a wildcard stands in front of an address"];
   return [];
+}
+
+/** Rule 22: what Python strips from the ends of a string, and what it calls printable. */
+function trimmedName(name: string): string {
+  const edge =
+    "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}]";
+  return name.replace(new RegExp(`^${edge}+|${edge}+$`, "gu"), "");
 }
 
 /** The rules of the reference for a whole file, read literally off its data. */
@@ -127,6 +157,9 @@ function literalProblems(data: unknown): string[] {
   const found: string[] = [];
   const onlyKeys = (value: Record<string, unknown>, allowed: string[]): void => {
     if (Object.keys(value).some((key) => !allowed.includes(key))) found.push("an unknown key");
+  };
+  const oneLine = (value: unknown, what: string): void => {
+    if (typeof value !== "string" || !ONE_LINE.test(value)) found.push(`${what} is not one line of printable ASCII`);
   };
   if (!isRecord(data)) return ["the file is not a mapping"];
   onlyKeys(data, ["version", "programmes"]);
@@ -141,9 +174,16 @@ function literalProblems(data: unknown): string[] {
     }
     onlyKeys(programme, ["name", "include", "exclude", "request"]);
     const { name, include, exclude, request } = programme;
-    if (typeof name !== "string" || name.trim() === "") found.push("a programme has no name");
-    if (names.has(name)) found.push("a programme name is used twice");
-    names.add(name);
+    if (typeof name !== "string") {
+      found.push("a programme has no name");
+    } else {
+      const trimmed = trimmedName(name);
+      const length = [...trimmed].length;
+      if (length < 1 || length > 100) found.push("a name is not 1 to 100 characters long");
+      if (/(?! )[\p{C}\p{Z}]/u.test(trimmed)) found.push("a name has a character that does not print");
+      if (names.has(trimmed)) found.push("a programme name is used twice");
+      names.add(trimmed);
+    }
     if (!Array.isArray(include) || include.length === 0) found.push("include is not a list with entries");
     if ("exclude" in programme && !Array.isArray(exclude)) found.push("exclude is not a list");
     for (const list of [include, exclude]) {
@@ -155,14 +195,16 @@ function literalProblems(data: unknown): string[] {
       continue;
     }
     onlyKeys(request, ["user_agent", "headers", "rate_limit"]);
-    if ("user_agent" in request && typeof request["user_agent"] !== "string") found.push("user_agent is not a string");
+    if ("user_agent" in request) oneLine(request["user_agent"], "the user agent");
     const headers = request["headers"];
     if ("headers" in request && !isRecord(headers)) found.push("headers is not a mapping");
     if (isRecord(headers)) {
+      const lower = Object.keys(headers).map((header) => header.toLowerCase());
+      if (new Set(lower).size !== lower.length) found.push("two header names differ only in case");
       for (const [header, value] of Object.entries(headers)) {
         if (!TOKEN.test(header)) found.push("a header name is not a token");
         if (REFUSED_HEADERS.includes(header.toLowerCase())) found.push("a refused header");
-        if (typeof value !== "string") found.push("a header value is not a string");
+        oneLine(value, "a header value");
       }
     }
     const limit = request["rate_limit"];
@@ -185,17 +227,48 @@ function literalProblems(data: unknown): string[] {
   return found;
 }
 
+/**
+ * Words that the YAML library takes for numbers or dates in its YAML 1.1
+ * mode although YAML 1.1 itself, and other readers of it, take them for
+ * strings: "e1", "0:30", "2026-1-1", a lone dot. The reader goes by YAML.
+ */
+const ONLY_THIS_LIBRARY = [
+  /^[-+]?(?:[0-9][0-9_]*)?(?:\.[0-9_]*)?[eE][-+]?[0-9]+$/,
+  /^[-+]?\.[0-9_]*$/,
+  /^[-+]?0[0-9_]*(?::[0-5]?[0-9])+$/,
+  /^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$/,
+  /^[-+]?0[0-9_]+$/,
+];
+
 function checkLoaded(scope: Scope, text: string): void {
-  // The second reading finds nothing wrong with a file that loaded.
-  const data: unknown = parse(text);
+  // Rule 21: nothing of YAML that the format does not use.
+  let extras = 0;
+  visit(parseDocument(text), (_index, node) => {
+    if (isAlias(node) || (isNode(node) && (node.anchor !== undefined || node.tag !== undefined))) extras++;
+  });
+  expect(extras, text).toBe(0);
+
+  // Rules 19 and 20: read with the types of YAML 1.2 and of YAML 1.1, the file is the same file.
+  const data: unknown = parse(text, { version: "1.2" });
+  const older: unknown = parse(text, { version: "1.1", merge: false });
   expect(literalProblems(data), text).toEqual([]);
+  const same = (now: unknown, then: unknown): boolean => {
+    if (typeof now === "string" && typeof then !== "string") return ONLY_THIS_LIBRARY.some((form) => form.test(now));
+    if (Array.isArray(now))
+      return Array.isArray(then) && now.length === then.length && now.every((item, i) => same(item, then[i]));
+    if (isRecord(now)) {
+      return isRecord(then) && Object.keys(now).every((key) => same(now[key], then[key] ?? then[String(key)]));
+    }
+    return now === then;
+  };
+  expect(same(data, older), text).toBe(true);
 
   // What was loaded is what the file says.
   const written = (isRecord(data) ? data["programmes"] : []) as Array<Record<string, unknown>>;
   expect(
     scope.programmes.map((programme) => programme.name),
     text,
-  ).toEqual(written.map((programme) => programme["name"]));
+  ).toEqual(written.map((programme) => trimmedName(String(programme["name"]))));
   scope.programmes.forEach((programme, index) => {
     const source = written[index] ?? {};
     const include = (source["include"] ?? []) as unknown[];
@@ -241,8 +314,8 @@ test("any text is answered with a scope or with a list of problems, and what loa
       return `${text.slice(0, target.index)}"${pick(VALUES)}"${text.slice(target.index + target[0].length)}`;
     }
     if (kind < 0.45) {
-      // Another value in the place of a number or a plain word after a colon.
-      const scalars = [...text.matchAll(/(?<=: )[A-Za-z0-9.~-]+(?=[ ,}\n]|$)/gm)];
+      // Another value in the place of a number or a word without quotes, after a colon or in a list.
+      const scalars = [...text.matchAll(/(?<=: |\[|, )[A-Za-z0-9.~:_+-]+(?=[ ,}\]\n]|$)/gm)];
       if (scalars.length === 0) return text;
       const target = pick(scalars);
       return text.slice(0, target.index) + pick(SCALARS) + text.slice(target.index + target[0].length);

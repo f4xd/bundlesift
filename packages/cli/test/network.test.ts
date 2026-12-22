@@ -54,6 +54,33 @@ describe("no scope file, no network", () => {
     expect(network.requests).toEqual([]);
   });
 
+  test("a scope file that is too long or is not UTF-8 is refused, and one that is too long is not read", async () => {
+    const network = new FakeNetwork();
+    const fine = 'version: 1\nprogrammes:\n  - name: a\n    include: ["www.example.com"]\n';
+    const long = await cli(["https://www.example.com/app.js", "--scope", "scope.yaml"], {
+      network,
+      files: { "scope.yaml": `${fine}# ${"x".repeat(1_200_000)}` },
+    });
+    expect(long.code).toBe(3);
+    expect(long.stderr).toContain(
+      `scope.yaml is not valid:\n  - The file is ${fine.length + 2 + 1_200_000} bytes long. A scope file has at most 1048576 bytes (1 MiB).`,
+    );
+    // A file in another encoding: the byte 0xFC is a letter in Latin-1 and nothing at all in UTF-8.
+    const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
+    const latin1 = Uint8Array.from([
+      ...encode('version: 1\nprogrammes:\n  - name: a\n    include: ["b'),
+      0xfc,
+      ...encode('cher.example"]\n'),
+    ]);
+    const other = await cli(["https://www.example.com/app.js", "--scope", "scope.yaml"], {
+      network,
+      files: { "scope.yaml": latin1 },
+    });
+    expect(other.code).toBe(3);
+    expect(other.stderr).toContain("scope.yaml is not valid:\n  - The file is not UTF-8 text.");
+    expect(network.requests).toEqual([]);
+  });
+
   test("local files need no scope file, and one that is given is still checked", async () => {
     const fine = await cli(["app.js", "-q"], { files: { "app.js": "a();" } });
     expect(fine.code).toBe(0);

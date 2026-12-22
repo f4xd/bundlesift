@@ -118,12 +118,25 @@ describe("reports and messages on the command line", () => {
     expect(unseenIn(scope.stderr, ["\n", "\t"])).toEqual([]);
   });
 
-  test("the name of a programme may hold anything, and still does no harm in a report", async () => {
-    // The shared reference asks for a name and no more, so this file loads.
+  test("a programme name with a control character is refused, and the message shows it written out", async () => {
     const name = "red\x1b[31mname\x9b31m\x7f";
     const network = new FakeNetwork().on("https://www.example.com/app.js", () => script('fetch("/api/x");'));
     const files = {
       "scope.yaml": `version: 1\nprogrammes:\n  - name: ${JSON.stringify(name)}\n    include: ["www.example.com"]\n`,
+    };
+    const run = await cli(["--scope", "scope.yaml", "https://www.example.com/app.js"], { network, files });
+    expect(run.code).toBe(3);
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain('programmes[0].name: has a character in it that does not print ("\\u001b").');
+    expect(unseenIn(run.stderr, ["\n", "\t"])).toEqual([]);
+    expect(network.requests).toEqual([]);
+  });
+
+  test("a report of a run that used the network holds the programme name as the file has it", async () => {
+    const network = new FakeNetwork().on("https://www.example.com/app.js", () => script('fetch("/api/x");'));
+    const files = {
+      "scope.yaml":
+        'version: 1\nprogrammes:\n  - name: "  Example programme 2026  "\n    include: ["www.example.com"]\n',
     };
     const urls = ["https://www.example.com/app.js", "https://www.example.com/missing.js"];
     const run = await cli(["--scope", "scope.yaml", ...urls, "--markdown", "report.md"], { network, files });
@@ -131,10 +144,9 @@ describe("reports and messages on the command line", () => {
     const markdown = await run.read("report.md");
     expect(unseenIn(run.stdout, ["\n"])).toEqual([]);
     expect(unseenIn(markdown, ["\n", "\t"])).toEqual([]);
-    expect(unseenIn(run.stderr, ["\n", "\t"])).toEqual([]);
-    expect(markdown).toContain("red\\u{1b}[31mname\\u{9b}31m\\u{7f}");
     const report = JSON.parse(run.stdout) as Report;
-    expect(report.network?.programmes).toEqual([name]);
-    expect(report.network?.downloaded[0]?.programme).toBe(name);
+    expect(report.network?.programmes).toEqual(["Example programme 2026"]);
+    expect(report.network?.downloaded[0]?.programme).toBe("Example programme 2026");
+    expect(markdown).toContain("Example programme 2026");
   });
 });

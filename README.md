@@ -163,22 +163,27 @@ The full reference, shared with the recon tool, is in [`docs/scope-file.md`](doc
 
 The file is read strictly, so that it means the same to both tools and a typo cannot change what is in scope. A file with a problem is refused as a whole, the problems are listed with their place (the first hundred, when there are more), and no request is made. These are errors:
 
-- an unknown key at any level, a key that appears twice in one mapping, two programmes with the same name;
-- a missing or unsupported `version`, no programmes, a programme without a name or without an `include` entry;
-- an `include` or `exclude` that is not a list of strings, and a key with no value (`exclude:` on its own);
-- an entry that is not a bare host, a wildcard, an IP address or a range: one with a scheme, a port, a path, credentials or white space, a `*` anywhere but as the whole leftmost label, a range with bits set beyond its prefix length (`192.0.2.1/28`);
-- a header that spoofs origin or identity (`X-Forwarded-For` and the like), a header the HTTP client sets itself (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`), a header name that is not an HTTP token, a header value that is not a string (write `"7"`, not `7`);
-- a `requests_per_second` that is not a positive number, and a `concurrency` that is not a positive whole number. A rate may be fractional (`0.5` is one request every two seconds); a concurrency may not.
+- an unknown key at any level, a key that appears twice in one mapping, and a key with nothing after it;
+- a missing `version`, or one that is not the plain number `1`; no programmes; a programme without an `include` entry;
+- a programme name that is not 1 to 100 printable characters long once the white space around it is taken off, and two programmes whose names are then the same;
+- an `include` or `exclude` that is not a list of strings;
+- an entry that is not a bare host, a wildcard, an IP address or a range in its plain form: one with a scheme, a port, a path, credentials or white space; a `*` anywhere but as the whole leftmost label; a range with bits set beyond its prefix length (`192.0.2.1/28`) or with a netmask after the slash; an address in square brackets; an IPv4-mapped IPv6 address or range; `*.` in front of an IP address;
+- a header that spoofs origin or identity (`X-Forwarded-For` and the like); a header that the HTTP client owns or that changes how the connection behaves (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Proxy-Authorization`, `Proxy-Connection`); a header name that is not an HTTP token; two header names in one programme that differ only in case;
+- a header value or a `user_agent` that is not one line of printable ASCII: an empty one, one with a space or a tab at either end, one with a line break, another control character or a non-ASCII character in it. A tab inside is fine;
+- a number that is not written plainly. `requests_per_second` is digits with an optional fraction (`2`, `0.5`), `concurrency` is digits (`4`), both are above zero, and neither is in quotes. A sign, an exponent, a leading zero, an underscore, `0x`, `.inf` and the like are errors, and so is `3.0` for the concurrency;
+- a value that should be a string and that YAML reads as something else when it has no quotes, such as `yes`, `no`, `on`, `off`, `true`, `null`, `~`, `123`, `010`, `1e3`, `1:30` or `2026-01-01`. Put it in quotes. A plain word such as `example.com` or `192.0.2.1` needs none;
+- anchors, aliases, tags, merge keys and a second YAML document. An entry that starts with `*` must be in quotes, since YAML takes it for an alias otherwise;
+- a file that is not UTF-8, or that is larger than 1 MiB.
 
-Where the reference says nothing, this tool does the following:
+Three more things are refused although no rule of the reference names them, each for the safety of the scope decision:
 
-- The file is read as YAML 1.2, so an unquoted `yes`, `no` or `on` is a string and not a truth value. Put entries that start with `*` in quotes, and anything another YAML reader could take for a number or a date. A `%YAML` line that asks for another version, more than one such line, a tag or a directive the reader does not know, a second document in the file and a key that is not a string are errors.
-- IPv6 addresses are written without brackets, and IPv4 addresses as four decimal numbers. A range of IPv4-mapped addresses (`::ffff:192.0.2.0/124`) is the IPv4 range it stands for, as a single mapped address is. An entry with a control character in it is an error, like one with white space.
-- The name of a programme and `user_agent` must be strings. A blank `user_agent` means the default of the tool.
-- A scope file may be up to 4,194,304 characters long, and may set and use YAML anchors up to 10,000 times in all. Whatever the file holds, reading it takes time in proportion to its length: a value that anchors use in many places is read once.
-- A header value that loads but cannot be sent exactly as it is written, one with a line break or with white space at either end, is never sent in another shape: nothing is requested for that programme, and the report says why. The same goes for a header that the HTTP client of Node sets, drops or refuses by itself: `Keep-Alive`, `Upgrade`, `Expect` and `Sec-Fetch-Mode`.
-- When two names in `headers` differ only by case, or one of them is `User-Agent` or `Accept`, the later one is sent and the earlier one is not.
-- The HTTP client adds headers of its own to every request (`Connection`, `Accept-Language`, `Accept-Encoding`, `Sec-Fetch-Mode`). Next to a conditional header such as `If-None-Match` it adds `Cache-Control` and `Pragma`, and next to `Range` it adds `identity` to `Accept-Encoding`.
+- an entry that is an IP address in a notation that only some software reads as one (`0x7f.1`, `010.0.0.1`, `3221225985`, `127.1`). To the URL parser and to a resolver it is an address, so as a host name it would match nothing, and an exclude written that way would exclude nothing;
+- an entry with a control character in it, which the URL parser would drop without a word;
+- an entry that is no host name at all, such as `-bad-.example.com`.
+
+What is not valid YAML is refused as well; that includes two `%YAML` lines and a file nested too deeply to read. A single `%YAML 1.1` or `%YAML 1.2` line is fine and changes nothing, because every value is read as it is written and not by the types of one version of YAML. A programme is named in reports without the white space around its name.
+
+Two headers that the rules allow cannot be sent as written with the HTTP client of Node: `Sec-Fetch-Mode`, in which Node puts its own value, and `__proto__`, which Node drops. The tool then makes no request for that programme and says why. A header in `headers` named `User-Agent` or `Accept`, in any case, replaces the one the tool would send. The client also adds headers of its own to every request (`Connection`, `Accept-Language`, `Accept-Encoding`, `Sec-Fetch-Mode`); next to a conditional header such as `If-None-Match` it adds `Cache-Control` and `Pragma`, and next to `Range` it adds `identity` to `Accept-Encoding`.
 
 The shared conformance cases are in [`packages/cli/test/fixtures/scope-cases.json`](packages/cli/test/fixtures/scope-cases.json) and the test suite runs every one of them: hosts in and out of scope, files that must be refused, files that must load, and redirects.
 

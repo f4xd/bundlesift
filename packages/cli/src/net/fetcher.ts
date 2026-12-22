@@ -493,12 +493,12 @@ function requestHeaders(
 
 /**
  * Headers that the request function of Node does not send as a caller gives
- * them: it refuses a request that has "Keep-Alive", "Upgrade" or "Expect",
- * puts its own value in "Sec-Fetch-Mode", and drops "__proto__". The scope
- * file may name them, since the shared reference does not refuse them; a
- * request with them is not made.
+ * them, and that the shared reference does not refuse: it puts its own value
+ * in "Sec-Fetch-Mode", and it drops "__proto__". A scope file may name them;
+ * a request with them is not made. The headers it refuses outright, such as
+ * "Keep-Alive", are refused by the reference too, when the file is loaded.
  */
-const CLIENT_OWNED = new Set(["keep-alive", "upgrade", "expect", "sec-fetch-mode"]);
+const CLIENT_OWNED = new Set(["sec-fetch-mode"]);
 
 /** True for any control character but the tab, which may stand inside a header value. */
 function hasControlCharacter(text: string): boolean {

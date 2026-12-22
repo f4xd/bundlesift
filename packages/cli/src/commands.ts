@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   analyze,
@@ -20,7 +20,7 @@ import { DEFAULT_USER_AGENT, EXIT, UsageError } from "./meta.ts";
 import { ScopedFetcher } from "./net/fetcher.ts";
 import type { Clock } from "./net/limiter.ts";
 import { requireEmptyDirectory, writeBeautified, writeSourceTrees, writeTextFile } from "./output.ts";
-import { parseScope, ScopeError, type Scope } from "./scope/scope.ts";
+import { MAX_SCOPE_BYTES, parseScopeBytes, ScopeError, tooLong, type Scope } from "./scope/scope.ts";
 import { plainJson, visible } from "./terminal.ts";
 
 /** Everything the commands touch outside their arguments, so that tests can stand in for it. */
@@ -45,24 +45,30 @@ const WHY_SCOPE = [
 class ScopeFileError extends Error {}
 
 async function loadScope(file: string, cwd: string): Promise<Scope> {
-  let text: string;
+  let bytes: Uint8Array;
   try {
-    text = await readFile(path.resolve(cwd, file), "utf8");
+    const location = path.resolve(cwd, file);
+    // A scope file has at most 1 MiB. One that is larger is not read at all.
+    const { size } = await stat(location);
+    if (size > MAX_SCOPE_BYTES) throw new ScopeError([tooLong(size)]);
+    bytes = await readFile(location);
   } catch (error) {
+    if (error instanceof ScopeError) throw new ScopeFileError(notValid(file, error));
     throw new ScopeFileError(
       `The scope file ${file} cannot be read: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   try {
-    return parseScope(text);
+    // The bytes, not text: a file that is not UTF-8 is refused, not read with its wrong bytes replaced.
+    return parseScopeBytes(bytes);
   } catch (error) {
-    if (error instanceof ScopeError) {
-      throw new ScopeFileError(
-        `The scope file ${file} is not valid:\n${error.problems.map((problem) => `  - ${problem}`).join("\n")}`,
-      );
-    }
+    if (error instanceof ScopeError) throw new ScopeFileError(notValid(file, error));
     throw error;
   }
+}
+
+function notValid(file: string, error: ScopeError): string {
+  return `The scope file ${file} is not valid:\n${error.problems.map((problem) => `  - ${problem}`).join("\n")}`;
 }
 
 function analyzeOptions(args: Arguments, environment: Environment): AnalyzeOptions {

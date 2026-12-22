@@ -1,16 +1,23 @@
 import { describe, expect, test } from "vitest";
 import { clientRefusal, hostOf, ScopedFetcher, parseHttpUrl, type ResourceRequest } from "../src/net/fetcher.ts";
-import { parseScope } from "../src/scope/scope.ts";
+import { parseScope, Scope, type RequestSettings } from "../src/scope/scope.ts";
 import { LONGEST_TIMER_MS, sleepInSteps } from "../src/net/limiter.ts";
 import { FakeClock, FakeNetwork, redirect, SCOPE, script, status } from "./support.ts";
 
 function setup(
-  options: { retries?: number; maxRedirects?: number; maxBytes?: number; chance?: number; scope?: string } = {},
+  options: {
+    retries?: number;
+    maxRedirects?: number;
+    maxBytes?: number;
+    chance?: number;
+    scope?: string;
+    built?: Scope;
+  } = {},
 ) {
   const clock = new FakeClock(options.chance ?? 0);
   const network = new FakeNetwork(clock);
   const fetcher = new ScopedFetcher({
-    scope: parseScope(options.scope ?? SCOPE),
+    scope: options.built ?? parseScope(options.scope ?? SCOPE),
     userAgent: "tool-default/0.0",
     fetch: network.fetch,
     clock,
@@ -455,55 +462,85 @@ describe("request settings from the scope file", () => {
       '    include: ["app.example.org"]',
     ].join("\n");
 
-  test("a blank user agent means the default of the tool", async () => {
-    for (const blank of ['""', '"   "']) {
-      const { network, fetcher } = setup({ scope: scopeWith(`user_agent: ${blank}`) });
-      network.on("https://www.example.com/a.js", "a();");
-      expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
-      expect(network.requests[0]?.headers["user-agent"], blank).toBe("tool-default/0.0");
-    }
+  /**
+   * The same two programmes put together by hand. The reader refuses a value that cannot be sent, so the
+   * check that the fetcher makes for itself can only be reached with a scope that did not come from a file.
+   */
+  const scopeOf = (request: Partial<RequestSettings>): Scope =>
+    new Scope(
+      ["custom:www.example.com", "plain:app.example.org"].map((pair, index) => {
+        const [name = "", host = ""] = pair.split(":");
+        const settings = { userAgent: null, headers: {}, requestsPerSecond: 2, concurrency: 4 };
+        return {
+          name,
+          include: [{ kind: "host", host }],
+          exclude: [],
+          request: index === 0 ? { ...settings, ...request } : settings,
+        };
+      }),
+    );
+  const headersOf = (pairs: Array<[string, string]>): Record<string, string> => {
+    const headers = Object.create(null) as Record<string, string>;
+    for (const [name, value] of pairs) headers[name] = value;
+    return headers;
+  };
+
+  test("the user agent and the headers of the programme are sent as the file has them", async () => {
+    const { network, fetcher } = setup({
+      scope: scopeWith('user_agent: "tool/1.0 (+contact)"', 'headers: { "X-Note": "a\\tb; c=d", "constructor": "c" }'),
+    });
+    network.on("https://www.example.com/a.js", "a();").on("https://app.example.org/b.js", "b();");
+    expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
+    expect((await fetcher.get(input("https://app.example.org/b.js")))?.body).toBe("b();");
+    expect(network.requests[0]?.headers).toEqual({
+      "user-agent": "tool/1.0 (+contact)",
+      accept: "application/javascript, text/javascript, */*;q=0.1",
+      "x-note": "a\tb; c=d",
+      constructor: "c",
+    });
+    expect(network.requests[1]?.headers).toEqual({
+      "user-agent": "tool-default/0.0",
+      accept: "application/javascript, text/javascript, */*;q=0.1",
+    });
   });
 
-  test("a header of the programme replaces the one of the tool, whatever its case, and the later one wins", async () => {
+  test("a header of the programme replaces the one of the tool, whatever its case", async () => {
     const { network, fetcher } = setup({
       scope: scopeWith(
         'user_agent: "from-user-agent/1"',
-        'headers: { "user-agent": "from-headers/2", "ACCEPT": "text/plain", "X-A": "1", "x-a": "2", "constructor": "c" }',
+        'headers: { "user-agent": "from-headers/2", "ACCEPT": "text/plain" }',
       ),
     });
     network.on("https://www.example.com/a.js", "a();");
     expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
     // No header is sent twice and none is merged into a list of values.
-    expect(network.requests[0]?.headers).toEqual({
-      "user-agent": "from-headers/2",
-      accept: "text/plain",
-      "x-a": "2",
-      constructor: "c",
-    });
+    expect(network.requests[0]?.headers).toEqual({ "user-agent": "from-headers/2", accept: "text/plain" });
   });
 
-  test("a value that cannot be sent as it is written is never sent in another shape", async () => {
-    const unsendable: Array<[lines: string[], sentence: string]> = [
-      [['headers: { "X-Note": "first\\nsecond" }'], 'The value of "X-Note" has a control character'],
-      [['headers: { "X-Note": "a\\r\\nX-Injected: 1" }'], 'The value of "X-Note" has a control character'],
-      // A line break at the end would be dropped by the request function without a word.
-      [['headers: { "X-Note": "handle\\n" }'], 'The value of "X-Note" has a control character'],
-      [["headers:", "  X-Note: |", "    handle"], 'The value of "X-Note" has a control character'],
-      [['headers: { "X-Note": "a\\0b" }'], 'The value of "X-Note" has a control character'],
-      [['headers: { "X-Note": "a\\x01b" }'], 'The value of "X-Note" has a control character'],
-      [['headers: { "X-Note": "a\\x7Fb" }'], 'The value of "X-Note" has a control character'],
-      [['user_agent: "name/1\\r\\nX-Injected: 1"'], 'The value of "User-Agent" has a control character'],
-      [['headers: { "X-Note": "\\u65E5\\u672C" }'], 'The value of "X-Note" is refused'],
-      [['headers: { "__proto__": "x" }'], '"__proto__" is a header the HTTP client sets, drops or refuses by itself.'],
-      // White space around a value would be dropped by the request function without a word as well.
-      [['headers: { "X-Note": " padded" }'], 'The value of "X-Note" starts or ends with white space.'],
-      [['headers: { "X-Note": "padded " }'], 'The value of "X-Note" starts or ends with white space.'],
-      [['headers: { "X-Note": "\\tpadded" }'], 'The value of "X-Note" starts or ends with white space.'],
-      [['headers: { "X-Note": "   " }'], 'The value of "X-Note" starts or ends with white space.'],
-      [['user_agent: "  name/1.0  "'], 'The value of "User-Agent" starts or ends with white space.'],
+  test("the fetcher checks for itself that a value can be sent as it is, and never sends it in another shape", async () => {
+    const control = "has a control character in it, a line break for example.";
+    const blank = "starts or ends with white space.";
+    const unsendable: Array<[request: Partial<RequestSettings>, sentence: string]> = [
+      [{ headers: { "X-Note": "first\nsecond" } }, `The value of "X-Note" ${control}`],
+      [{ headers: { "X-Note": "a\r\nX-Injected: 1" } }, `The value of "X-Note" ${control}`],
+      // A line break or white space at the end would be dropped by the request function without a word.
+      [{ headers: { "X-Note": "handle\n" } }, `The value of "X-Note" ${control}`],
+      [{ headers: { "X-Note": "a\0b" } }, `The value of "X-Note" ${control}`],
+      [{ headers: { "X-Note": "\x01abc" } }, `The value of "X-Note" ${control}`],
+      [{ headers: { "X-Note": "abc\x1f" } }, `The value of "X-Note" ${control}`],
+      [{ headers: { "X-Note": "a\x7fb" } }, `The value of "X-Note" ${control}`],
+      [{ userAgent: "name/1\r\nX-Injected: 1" }, `The value of "User-Agent" ${control}`],
+      [{ headers: { "X-Note": "\u{65e5}\u{672c}" } }, 'The value of "X-Note" is refused'],
+      [{ headers: { "X-Note": " padded" } }, `The value of "X-Note" ${blank}`],
+      [{ headers: { "X-Note": "padded\t" } }, `The value of "X-Note" ${blank}`],
+      [{ userAgent: "  name/1.0  " }, `The value of "User-Agent" ${blank}`],
+      [
+        { headers: headersOf([["__proto__", "x"]]) },
+        '"__proto__" is a header the HTTP client sets, drops or refuses by itself.',
+      ],
     ];
-    for (const [lines, sentence] of unsendable) {
-      const { clock, network, fetcher } = setup({ scope: scopeWith(...lines) });
+    for (const [request, sentence] of unsendable) {
+      const { clock, network, fetcher } = setup({ built: scopeOf(request) });
       network.on("https://www.example.com/a.js", "a();").on("https://app.example.org/b.js", "b();");
       expect(await fetcher.get(input("https://www.example.com/a.js")), sentence).toBeNull();
       expect(await fetcher.get(input("https://www.example.com/b.js")), sentence).toBeNull();
@@ -524,30 +561,25 @@ describe("request settings from the scope file", () => {
     }
   });
 
-  test("a tab inside a value is fine, and so are an empty value and characters up to U+00FF", async () => {
+  test("a scope put together by hand: a blank user agent is the default, and of two spellings of a name the later is sent", async () => {
+    for (const blank of ["", "   "]) {
+      const { network, fetcher } = setup({ built: scopeOf({ userAgent: blank }) });
+      network.on("https://www.example.com/a.js", "a();");
+      expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
+      expect(network.requests[0]?.headers["user-agent"], JSON.stringify(blank)).toBe("tool-default/0.0");
+    }
     const { network, fetcher } = setup({
-      scope: scopeWith('headers: { "X-Note": "a\\tb", "X-Empty": "", "X-Latin": "caf\\xE9" }'),
+      built: scopeOf({ headers: { "X-A": "1", "x-a": "2", "X-Empty": "", "X-Latin": "caf\xe9" } }),
     });
     network.on("https://www.example.com/a.js", "a();");
     expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
-    expect(network.requests[0]?.headers["x-note"]).toBe("a\tb");
-    expect(network.requests[0]?.headers["x-empty"]).toBe("");
-    expect(network.requests[0]?.headers["x-latin"]).toBe("caf\xe9");
+    expect(network.requests[0]?.headers).toMatchObject({ "x-a": "2", "x-empty": "", "x-latin": "caf\xe9" });
   });
 
-  test("the first and the last character of a value are checked like the rest", async () => {
-    for (const value of ["\\x01abc", "abc\\x1F", "\\x1Fabc", "abc\\x01", "\\x7Fabc", "abc\\x7F", "\\0", "\\n"]) {
-      const { network, fetcher } = setup({ scope: scopeWith(`headers: { "X-Note": "${value}" }`) });
-      network.on("https://www.example.com/a.js", "a();");
-      expect(await fetcher.get(input("https://www.example.com/a.js")), value).toBeNull();
-      expect(network.requests, value).toEqual([]);
-      expect(fetcher.report().failed[0]?.detail, value).toContain("has a control character");
-    }
-  });
-
-  test("a header the request function of Node owns is not sent, whatever its case", async () => {
-    for (const name of ["Keep-Alive", "keep-alive", "UPGRADE", "Expect", "Sec-Fetch-Mode", "sec-fetch-mode"]) {
-      const { clock, network, fetcher } = setup({ scope: scopeWith(`headers: { "${name}": "x" }`) });
+  test("a header that the request function of Node overwrites is not sent, whatever its case", async () => {
+    // No rule refuses this name, so the file loads. Node puts its own value in the header.
+    for (const name of ["Sec-Fetch-Mode", "sec-fetch-mode", "SEC-FETCH-MODE"]) {
+      const { clock, network, fetcher } = setup({ scope: scopeWith(`headers: { "${name}": "navigate" }`) });
       network.on("https://www.example.com/a.js", "a();");
       expect(await fetcher.get(input("https://www.example.com/a.js")), name).toBeNull();
       expect(network.requests, name).toEqual([]);
