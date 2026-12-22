@@ -1,0 +1,1298 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/f4xd/bundlesift/blob/main/schema/report.schema.json",
+  "title": "Analysis report",
+  "description": "The JSON report of an analysis, format version 1.0. The same input always gives the same report: lists are ordered by content and there is no time in it unless asked for.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "tool", "options", "files", "summary", "findings"],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0",
+      "description": "The part before the dot changes only for breaking changes."
+    },
+    "kind": {
+      "const": "analysis"
+    },
+    "tool": {
+      "$ref": "#/$defs/toolInfo"
+    },
+    "generatedAt": {
+      "type": "string",
+      "description": "ISO 8601 time. Present only when the caller asked for it."
+    },
+    "options": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sites", "revealSecrets"],
+      "properties": {
+        "sites": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "revealSecrets": {
+          "type": "boolean"
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inputs", "files", "bytes", "parse", "findings", "hosts", "secrets"],
+      "properties": {
+        "inputs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "parse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["module", "script", "tolerant", "patternOnly"],
+          "properties": {
+            "module": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "script": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "tolerant": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "patternOnly": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "findings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "endpoints",
+            "graphql",
+            "urls",
+            "hosts",
+            "websockets",
+            "parameters",
+            "cloud",
+            "flags",
+            "config",
+            "sourceMaps",
+            "secrets",
+            "sinks"
+          ],
+          "properties": {
+            "endpoints": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "graphql": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "urls": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hosts": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "websockets": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "parameters": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cloud": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "flags": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "config": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sourceMaps": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "secrets": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sinks": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "hosts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sameSite", "thirdParty", "internal", "unclassified"],
+          "properties": {
+            "sameSite": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "thirdParty": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "internal": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unclassified": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["high", "medium", "low"],
+          "properties": {
+            "high": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "medium": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "low": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "findings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "endpoints",
+        "graphql",
+        "urls",
+        "hosts",
+        "websockets",
+        "parameters",
+        "cloud",
+        "flags",
+        "config",
+        "sourceMaps",
+        "secrets",
+        "sinks"
+      ],
+      "properties": {
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/endpoint"
+          }
+        },
+        "graphql": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/graphql"
+          }
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/url"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/host"
+          }
+        },
+        "websockets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/websocket"
+          }
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parameter"
+          }
+        },
+        "cloud": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cloud"
+          }
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/flag"
+          }
+        },
+        "config": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/config"
+          }
+        },
+        "sourceMaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sourceMap"
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/secret"
+          }
+        },
+        "sinks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sink"
+          }
+        }
+      }
+    },
+    "network": {
+      "description": "Present only when the command line tool used the network.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["programmes", "downloaded", "seenNotTouched", "failed"],
+      "properties": {
+        "programmes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "downloaded": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "finalUrl", "status", "bytes", "programme", "redirects", "role"],
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "finalUrl": {
+                "type": "string"
+              },
+              "status": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "programme": {
+                "type": "string"
+              },
+              "redirects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "role": {
+                "enum": ["script", "source-map"]
+              }
+            }
+          }
+        },
+        "seenNotTouched": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "host", "via", "from"],
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "via": {
+                "enum": ["input", "redirect", "source-map"]
+              },
+              "from": {
+                "type": ["string", "null"]
+              }
+            }
+          },
+          "description": "Out of scope: seen, not touched. Nothing was sent to these."
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url", "reason", "status", "detail", "via"],
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "reason": {
+                "enum": [
+                  "invalid-url",
+                  "http-error",
+                  "network-error",
+                  "timeout",
+                  "too-large",
+                  "not-javascript",
+                  "too-many-redirects",
+                  "blocked",
+                  "rate-limited",
+                  "host-backed-off"
+                ]
+              },
+              "status": {
+                "type": ["integer", "null"]
+              },
+              "detail": {
+                "type": "string"
+              },
+              "via": {
+                "enum": ["input", "redirect", "source-map"]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "location": {
+      "description": "Where a finding sits in an input.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "line", "column"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Input name: a path, an address or the name the caller gave."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line in the input as given."
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based column in UTF-16 code units, in the input as given."
+        },
+        "beautifiedLine": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line in the beautified copy. Present only for files the tool beautified."
+        }
+      }
+    },
+    "toolInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "kind",
+        "method",
+        "path",
+        "host",
+        "client",
+        "parameters",
+        "dynamic",
+        "confidence"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "kind": {
+          "enum": ["request", "route", "path", "base-url"],
+          "description": "request: seen at an HTTP call site. route: a router-style pattern. path: any other path-like string. base-url: a client base address."
+        },
+        "method": {
+          "type": ["string", "null"],
+          "description": "Upper-case HTTP method, or null when the code does not show one."
+        },
+        "path": {
+          "type": "string",
+          "description": "Path with {placeholders} for the parts that are not static. No query string."
+        },
+        "host": {
+          "type": ["string", "null"],
+          "description": "Host when the address was absolute. May contain placeholders."
+        },
+        "client": {
+          "enum": [
+            "fetch",
+            "fetch-style",
+            "xhr",
+            "axios-style",
+            "ky-style",
+            "request-object",
+            "beacon",
+            "event-source",
+            null
+          ]
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "in"],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "in": {
+                "enum": ["query", "body", "form"]
+              }
+            }
+          }
+        },
+        "dynamic": {
+          "type": "boolean"
+        },
+        "confidence": {
+          "enum": ["high", "medium", "low"]
+        }
+      }
+    },
+    "graphql": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "operationType",
+        "name",
+        "variables",
+        "fields",
+        "document",
+        "documentTruncated",
+        "source",
+        "persistedQueryHash"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "operationType": {
+          "enum": ["query", "mutation", "subscription", "fragment", "unknown"]
+        },
+        "name": {
+          "type": ["string", "null"]
+        },
+        "variables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Top-level fields of the operation."
+        },
+        "document": {
+          "type": ["string", "null"],
+          "description": "The document with white space collapsed, or null when only a name was seen."
+        },
+        "documentTruncated": {
+          "type": "boolean"
+        },
+        "source": {
+          "enum": ["document", "compiled", "operation-name"]
+        },
+        "persistedQueryHash": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "url": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "url",
+        "scheme",
+        "host",
+        "group",
+        "dynamic"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "url": {
+          "type": "string"
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Scheme without the colon; empty for protocol-relative addresses."
+        },
+        "host": {
+          "type": "string"
+        },
+        "group": {
+          "enum": ["same-site", "third-party", "internal", "unclassified"]
+        },
+        "dynamic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "host",
+        "group",
+        "internalReason",
+        "schemes"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "host": {
+          "type": "string"
+        },
+        "group": {
+          "enum": ["same-site", "third-party", "internal", "unclassified"]
+        },
+        "internalReason": {
+          "enum": [
+            "localhost",
+            "loopback-address",
+            "private-address",
+            "link-local-address",
+            "shared-address",
+            "internal-suffix",
+            "single-label",
+            null
+          ]
+        },
+        "schemes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "websocket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "url",
+        "host",
+        "group",
+        "source",
+        "dynamic"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "url": {
+          "type": "string"
+        },
+        "host": {
+          "type": ["string", "null"]
+        },
+        "group": {
+          "enum": ["same-site", "third-party", "internal", "unclassified", null]
+        },
+        "source": {
+          "enum": ["literal", "constructor"]
+        },
+        "dynamic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "context", "occurrences", "alsoAt", "detectedBy", "name", "in", "sources"],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "name": {
+          "type": "string"
+        },
+        "in": {
+          "enum": ["query", "body", "form"]
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "enum": ["url", "search-params", "json-body", "form-data", "request-options"]
+          }
+        }
+      }
+    },
+    "cloud": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "provider",
+        "kind",
+        "value",
+        "resource",
+        "note"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "resource": {
+          "type": ["string", "null"]
+        },
+        "note": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "flag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "context", "occurrences", "alsoAt", "detectedBy", "name", "value", "source", "via"],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": ["boolean", "string", "number", "null"]
+        },
+        "source": {
+          "enum": ["call", "object", "env"]
+        },
+        "via": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "kind",
+        "name",
+        "entries",
+        "entriesTruncated"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "kind": {
+          "enum": ["env-object", "global-config", "config-object", "env-reference"]
+        },
+        "name": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "value", "dynamic"],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "value": {
+                "type": ["string", "number", "boolean", "null"]
+              },
+              "dynamic": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "entriesTruncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "sourceMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "reference",
+        "via",
+        "inline",
+        "resolvedUrl",
+        "map",
+        "mapError"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "reference": {
+          "type": "string"
+        },
+        "via": {
+          "enum": ["comment", "header", "supplied"]
+        },
+        "inline": {
+          "type": "boolean"
+        },
+        "resolvedUrl": {
+          "type": ["string", "null"]
+        },
+        "map": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version",
+                "file",
+                "sourceRoot",
+                "sources",
+                "sourcesWithContent",
+                "names",
+                "sourceNames",
+                "sourceNamesTruncated"
+              ],
+              "properties": {
+                "version": {
+                  "type": ["number", "null"]
+                },
+                "file": {
+                  "type": ["string", "null"]
+                },
+                "sourceRoot": {
+                  "type": ["string", "null"]
+                },
+                "sources": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "sourcesWithContent": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "names": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "sourceNames": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "sourceNamesTruncated": {
+                  "type": "boolean"
+                }
+              }
+            }
+          ]
+        },
+        "mapError": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "secret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "rule",
+        "title",
+        "confidence",
+        "value",
+        "redacted",
+        "length",
+        "fingerprint",
+        "entropy",
+        "key",
+        "note"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "rule": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "confidence": {
+          "enum": ["high", "medium", "low"]
+        },
+        "value": {
+          "type": "string",
+          "description": "First and last characters only, unless the report was made with secrets revealed."
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "Start of the SHA-256 of the value."
+        },
+        "entropy": {
+          "type": "number",
+          "minimum": 0
+        },
+        "key": {
+          "type": ["string", "null"]
+        },
+        "note": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "sink": {
+      "description": "A place worth reading by hand. Not a vulnerability report.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "context", "occurrences", "alsoAt", "detectedBy", "kind", "sink", "confidence", "note"],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "kind": {
+          "enum": ["html-injection", "code-execution", "message-listener", "navigation"]
+        },
+        "sink": {
+          "type": "string"
+        },
+        "confidence": {
+          "enum": ["high", "medium", "low"]
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "sha256", "bytes", "lines", "minified", "beautified", "duplicates", "parse"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "minified": {
+          "type": "boolean"
+        },
+        "beautified": {
+          "type": "boolean"
+        },
+        "duplicates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "parse": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "issues"],
+          "properties": {
+            "mode": {
+              "enum": ["module", "script", "tolerant", "pattern-only"]
+            },
+            "issues": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["stage", "message", "line", "column"],
+                "properties": {
+                  "stage": {
+                    "enum": ["module", "script", "tolerant", "syntax-walk", "size"]
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": ["integer", "null"]
+                  },
+                  "column": {
+                    "type": ["integer", "null"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

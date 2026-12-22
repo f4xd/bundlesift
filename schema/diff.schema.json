@@ -1,0 +1,933 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/f4xd/bundlesift/blob/main/schema/diff.schema.json",
+  "title": "Comparison report",
+  "description": "What is new and what is gone between two analysis reports, format version 1.0.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "tool", "old", "new", "identical", "summary", "added", "removed", "changed"],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0"
+    },
+    "kind": {
+      "const": "diff"
+    },
+    "tool": {
+      "$ref": "#/$defs/toolInfo"
+    },
+    "generatedAt": {
+      "type": "string",
+      "description": "ISO 8601 time. Present only when the caller asked for it."
+    },
+    "old": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "files"],
+      "properties": {
+        "tool": {
+          "$ref": "#/$defs/toolInfo"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sha256"],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "new": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "files"],
+      "properties": {
+        "tool": {
+          "$ref": "#/$defs/toolInfo"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sha256"],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "identical": {
+      "type": "boolean",
+      "description": "True when nothing was added, removed or changed in the compared categories."
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoints", "hosts", "flags", "secrets", "graphql", "websockets", "parameters", "cloud"],
+      "properties": {
+        "endpoints": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "hosts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "flags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "graphql": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "websockets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "cloud": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["added", "removed", "unchanged"],
+          "properties": {
+            "added": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "removed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unchanged": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "added": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoints", "hosts", "flags", "secrets", "graphql", "websockets", "parameters", "cloud"],
+      "properties": {
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/endpoint"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/host"
+          }
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/flag"
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/secret"
+          }
+        },
+        "graphql": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/graphql"
+          }
+        },
+        "websockets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/websocket"
+          }
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parameter"
+          }
+        },
+        "cloud": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cloud"
+          }
+        }
+      },
+      "description": "In the new version and not in the old one. Entries come from the new report."
+    },
+    "removed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoints", "hosts", "flags", "secrets", "graphql", "websockets", "parameters", "cloud"],
+      "properties": {
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/endpoint"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/host"
+          }
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/flag"
+          }
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/secret"
+          }
+        },
+        "graphql": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/graphql"
+          }
+        },
+        "websockets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/websocket"
+          }
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parameter"
+          }
+        },
+        "cloud": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cloud"
+          }
+        }
+      },
+      "description": "In the old version and not in the new one. Entries come from the old report."
+    },
+    "changed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["flags"],
+      "properties": {
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "old", "new"],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "old": {
+                "type": ["boolean", "string", "number", "null"]
+              },
+              "new": {
+                "type": ["boolean", "string", "number", "null"]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "location": {
+      "description": "Where a finding sits in an input.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "line", "column"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Input name: a path, an address or the name the caller gave."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line in the input as given."
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based column in UTF-16 code units, in the input as given."
+        },
+        "beautifiedLine": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line in the beautified copy. Present only for files the tool beautified."
+        }
+      }
+    },
+    "toolInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "kind",
+        "method",
+        "path",
+        "host",
+        "client",
+        "parameters",
+        "dynamic",
+        "confidence"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "kind": {
+          "enum": ["request", "route", "path", "base-url"],
+          "description": "request: seen at an HTTP call site. route: a router-style pattern. path: any other path-like string. base-url: a client base address."
+        },
+        "method": {
+          "type": ["string", "null"],
+          "description": "Upper-case HTTP method, or null when the code does not show one."
+        },
+        "path": {
+          "type": "string",
+          "description": "Path with {placeholders} for the parts that are not static. No query string."
+        },
+        "host": {
+          "type": ["string", "null"],
+          "description": "Host when the address was absolute. May contain placeholders."
+        },
+        "client": {
+          "enum": [
+            "fetch",
+            "fetch-style",
+            "xhr",
+            "axios-style",
+            "ky-style",
+            "request-object",
+            "beacon",
+            "event-source",
+            null
+          ]
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "in"],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "in": {
+                "enum": ["query", "body", "form"]
+              }
+            }
+          }
+        },
+        "dynamic": {
+          "type": "boolean"
+        },
+        "confidence": {
+          "enum": ["high", "medium", "low"]
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "host",
+        "group",
+        "internalReason",
+        "schemes"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "host": {
+          "type": "string"
+        },
+        "group": {
+          "enum": ["same-site", "third-party", "internal", "unclassified"]
+        },
+        "internalReason": {
+          "enum": [
+            "localhost",
+            "loopback-address",
+            "private-address",
+            "link-local-address",
+            "shared-address",
+            "internal-suffix",
+            "single-label",
+            null
+          ]
+        },
+        "schemes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "flag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "context", "occurrences", "alsoAt", "detectedBy", "name", "value", "source", "via"],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": ["boolean", "string", "number", "null"]
+        },
+        "source": {
+          "enum": ["call", "object", "env"]
+        },
+        "via": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "secret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "rule",
+        "title",
+        "confidence",
+        "value",
+        "redacted",
+        "length",
+        "fingerprint",
+        "entropy",
+        "key",
+        "note"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "rule": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "confidence": {
+          "enum": ["high", "medium", "low"]
+        },
+        "value": {
+          "type": "string",
+          "description": "First and last characters only, unless the report was made with secrets revealed."
+        },
+        "redacted": {
+          "type": "boolean"
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "Start of the SHA-256 of the value."
+        },
+        "entropy": {
+          "type": "number",
+          "minimum": 0
+        },
+        "key": {
+          "type": ["string", "null"]
+        },
+        "note": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "graphql": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "operationType",
+        "name",
+        "variables",
+        "fields",
+        "document",
+        "documentTruncated",
+        "source",
+        "persistedQueryHash"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "operationType": {
+          "enum": ["query", "mutation", "subscription", "fragment", "unknown"]
+        },
+        "name": {
+          "type": ["string", "null"]
+        },
+        "variables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Top-level fields of the operation."
+        },
+        "document": {
+          "type": ["string", "null"],
+          "description": "The document with white space collapsed, or null when only a name was seen."
+        },
+        "documentTruncated": {
+          "type": "boolean"
+        },
+        "source": {
+          "enum": ["document", "compiled", "operation-name"]
+        },
+        "persistedQueryHash": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "websocket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "url",
+        "host",
+        "group",
+        "source",
+        "dynamic"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "url": {
+          "type": "string"
+        },
+        "host": {
+          "type": ["string", "null"]
+        },
+        "group": {
+          "enum": ["same-site", "third-party", "internal", "unclassified", null]
+        },
+        "source": {
+          "enum": ["literal", "constructor"]
+        },
+        "dynamic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["location", "context", "occurrences", "alsoAt", "detectedBy", "name", "in", "sources"],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "name": {
+          "type": "string"
+        },
+        "in": {
+          "enum": ["query", "body", "form"]
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "enum": ["url", "search-params", "json-body", "form-data", "request-options"]
+          }
+        }
+      }
+    },
+    "cloud": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "location",
+        "context",
+        "occurrences",
+        "alsoAt",
+        "detectedBy",
+        "provider",
+        "kind",
+        "value",
+        "resource",
+        "note"
+      ],
+      "properties": {
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "context": {
+          "type": "string",
+          "description": "Short excerpt around the first occurrence. Secret candidates are masked in it unless revealed."
+        },
+        "occurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many times the same finding was seen across all inputs."
+        },
+        "alsoAt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Further occurrences, capped."
+        },
+        "detectedBy": {
+          "enum": ["syntax", "pattern"],
+          "description": "From the syntax tree, or from text patterns when a file did not parse."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "resource": {
+          "type": ["string", "null"]
+        },
+        "note": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}
