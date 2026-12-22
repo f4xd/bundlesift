@@ -97,7 +97,7 @@ bundlesift [options] <input>...
 bundlesift diff [options] <old> <new>
 ```
 
-Inputs: a file; a directory (every `.js`, `.mjs` and `.cjs` file below it; hidden directories, `node_modules` and symbolic links are skipped); `-` for JavaScript on standard input; an `http(s)` address; and `--urls <file>` for a list of addresses, one per line or as JSON Lines with a `url` field (`--urls -` reads the list from standard input). That is the format the recon tool exports.
+Inputs: a file; a directory (every `.js`, `.mjs` and `.cjs` file below it; hidden directories, `node_modules` and symbolic links are skipped); `-` for JavaScript on standard input; an `http(s)` address; and `--urls <file>` for a list of addresses, one per line or as JSON Lines with a `url` field (`--urls -` reads the list from standard input). That is the format the recon tool exports. White space around a line is not part of it; the value of a `url` field is taken as it is written.
 
 | Option                        | Meaning                                                           |
 | ----------------------------- | ----------------------------------------------------------------- |

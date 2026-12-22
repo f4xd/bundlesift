@@ -18,7 +18,9 @@ export interface UrlList {
 /**
  * Reads a list of addresses: one per line, or JSON Lines with a "url" field
  * (the export of the recon tool). Blank lines and lines that start with # are
- * skipped. Both forms may be mixed.
+ * skipped. Both forms may be mixed. White space around a line is not part of
+ * it. The value of a "url" field is taken as it stands: an address is checked
+ * as it is written, so nothing is trimmed off one.
  */
 export function parseUrlList(text: string, source: string): UrlList {
   const urls: string[] = [];
@@ -41,7 +43,7 @@ export function parseUrlList(text: string, source: string): UrlList {
         return;
       }
     }
-    const url = (candidate as string).trim();
+    const url = candidate as string;
     if (!/^https?:\/\//i.test(url)) {
       problems.push({ input: where, message: "Not an http or https address." });
       return;

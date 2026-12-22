@@ -173,18 +173,23 @@ describe("address lists", () => {
       "{broken json",
       "www.example.com/e.js",
       "ftp://www.example.com/f.js",
+      '{"url": " https://www.example.com/g.js"}',
+      '  {"url": "https://www.example.com/h.js "}  ',
     ].join("\r\n");
     const parsed = parseUrlList(text, "urls.txt");
+    // White space around a line is not part of it. Inside a "url" field it is part of the address.
     expect(parsed.urls).toEqual([
       "https://www.example.com/a.js",
       "https://www.example.com/b.js",
       "https://www.example.com/c.js",
+      "https://www.example.com/h.js ",
     ]);
     expect(parsed.problems.map((problem) => `${problem.input}: ${problem.message}`)).toEqual([
       'urls.txt:7: The JSON line has no "url" field with a string value.',
       "urls.txt:8: The line starts like JSON and is not valid JSON.",
       "urls.txt:9: Not an http or https address.",
       "urls.txt:10: Not an http or https address.",
+      "urls.txt:11: Not an http or https address.",
     ]);
   });
 });
