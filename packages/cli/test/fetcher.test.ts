@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { ScopedFetcher, parseHttpUrl, type ResourceRequest } from "../src/net/fetcher.ts";
+import { clientRefusal, hostOf, ScopedFetcher, parseHttpUrl, type ResourceRequest } from "../src/net/fetcher.ts";
 import { parseScope } from "../src/scope/scope.ts";
+import { LONGEST_TIMER_MS, sleepInSteps } from "../src/net/limiter.ts";
 import { FakeClock, FakeNetwork, redirect, SCOPE, script, status } from "./support.ts";
 
 function setup(
@@ -214,6 +215,39 @@ describe("rate limiting and concurrency", () => {
     expect(clock.time).toBe(4000);
   });
 
+  test("a very low rate is waited for in full, in steps that a timer can take", async () => {
+    const { network, fetcher } = setup({
+      scope: [
+        "version: 1",
+        "programmes:",
+        "  - name: glacial",
+        '    include: ["example.com"]',
+        "    request:",
+        "      rate_limit: { requests_per_second: 0.0000001 }",
+      ].join("\n"),
+    });
+    network.on("https://example.com/0.js", "x();").on("https://example.com/1.js", "x();");
+    await Promise.all([0, 1].map((i) => fetcher.get(input(`https://example.com/${i}.js`))));
+    // One request in ten million seconds: the second one waits that long, not one millisecond.
+    expect(network.requests.map((request) => request.at)).toEqual([0, 10_000_000_000]);
+
+    // The clock of the system waits in steps, because one timer cannot wait longer than about 24 days.
+    const steps: number[] = [];
+    await sleepInSteps(5_000_000_000, (step) => {
+      steps.push(step);
+      return Promise.resolve();
+    });
+    expect(steps).toEqual([LONGEST_TIMER_MS, LONGEST_TIMER_MS, 5_000_000_000 - 2 * LONGEST_TIMER_MS]);
+    expect(LONGEST_TIMER_MS).toBe(2_147_483_647);
+    const none: number[] = [];
+    await sleepInSteps(0, (step) => Promise.resolve(void none.push(step)));
+    await sleepInSteps(-5, (step) => Promise.resolve(void none.push(step)));
+    expect(none).toEqual([]);
+    const short: number[] = [];
+    await sleepInSteps(250, (step) => Promise.resolve(void short.push(step)));
+    expect(short).toEqual([250]);
+  });
+
   test("the default is two requests a second, and jitter only ever adds time", async () => {
     const { network, fetcher } = setup({ chance: 0.999 });
     for (let i = 0; i < 3; i++) network.on(`https://app.example.org/${i}.js`, "x();");
@@ -258,6 +292,61 @@ describe("rate limiting and concurrency", () => {
     expect(results.every((result) => result !== null)).toBe(true);
     // The first programme allows two at a time.
     expect(most).toBe(2);
+  });
+});
+
+describe("one host, however an address spells it", () => {
+  test("the host of an address is written one way", () => {
+    expect(hostOf(new URL("https://WWW.Example.COM./a.js"))).toBe("www.example.com");
+    expect(hostOf(new URL("https://www.example.com/a.js"))).toBe("www.example.com");
+    expect(hostOf(new URL("http://[::ffff:192.0.2.1]:8080/"))).toBe("192.0.2.1");
+    expect(hostOf(new URL("http://[::ffff:c000:201]/"))).toBe("192.0.2.1");
+    expect(hostOf(new URL("http://3221225985/"))).toBe("192.0.2.1");
+    expect(hostOf(new URL("http://192.0.2.1/"))).toBe("192.0.2.1");
+    expect(hostOf(new URL("http://[2001:DB8:0:0::1]/"))).toBe("[2001:db8::1]");
+  });
+
+  test("the rate of a host is counted once for all its spellings", async () => {
+    // One request a second for this programme: to the host, not to each way of writing it.
+    const spaced = async (urls: string[]): Promise<number[]> => {
+      const { network, fetcher } = setup();
+      for (const url of urls) network.on(new URL(url).href, "x();");
+      await Promise.all(urls.map((url) => fetcher.get(input(url))));
+      expect(network.requests).toHaveLength(urls.length);
+      return network.requests.map((request) => request.at);
+    };
+    expect(
+      await spaced([
+        "https://www.example.com/0.js",
+        "https://www.example.com./1.js",
+        "https://WWW.example.com/2.js",
+        "https://www.example.com./3.js",
+      ]),
+    ).toEqual([0, 1000, 2000, 3000]);
+    expect(
+      await spaced(["https://192.0.2.1/0.js", "https://[::ffff:192.0.2.1]/1.js", "https://3221225985/2.js"]),
+    ).toEqual([0, 1000, 2000]);
+    // Two hosts are still two hosts.
+    expect(await spaced(["https://www.example.com/0.js", "https://api.example.com/1.js"])).toEqual([0, 0]);
+  });
+
+  test("a host that asked the tool to stop is left alone under every spelling", async () => {
+    const { network, fetcher } = setup({ retries: 0 });
+    network.on("https://www.example.com/a.js", () => status(429, "", { "retry-after": "1" }));
+    network.on("https://www.example.com./b.js", "b();");
+    network.on("https://192.0.2.1/a.js", () => status(429, "", { "retry-after": "1" }));
+    network.on("https://[::ffff:c000:201]/b.js", "b();");
+    expect(await fetcher.get(input("https://www.example.com/a.js"))).toBeNull();
+    expect(await fetcher.get(input("https://www.example.com./b.js"))).toBeNull();
+    expect(await fetcher.get(input("https://192.0.2.1/a.js"))).toBeNull();
+    expect(await fetcher.get(input("https://[::ffff:192.0.2.1]/b.js"))).toBeNull();
+    expect(network.urls).toEqual(["https://www.example.com/a.js", "https://192.0.2.1/a.js"]);
+    expect(fetcher.report().failed.map((failure) => [failure.url, failure.reason])).toEqual([
+      ["https://192.0.2.1/a.js", "rate-limited"],
+      ["https://[::ffff:c000:201]/b.js", "host-backed-off"],
+      ["https://www.example.com./b.js", "host-backed-off"],
+      ["https://www.example.com/a.js", "rate-limited"],
+    ]);
   });
 });
 
@@ -405,7 +494,13 @@ describe("request settings from the scope file", () => {
       [['headers: { "X-Note": "a\\x7Fb" }'], 'The value of "X-Note" has a control character'],
       [['user_agent: "name/1\\r\\nX-Injected: 1"'], 'The value of "User-Agent" has a control character'],
       [['headers: { "X-Note": "\\u65E5\\u672C" }'], 'The value of "X-Note" is refused'],
-      [['headers: { "__proto__": "x" }'], 'A header named "__proto__" cannot be sent.'],
+      [['headers: { "__proto__": "x" }'], '"__proto__" is a header the HTTP client sets, drops or refuses by itself.'],
+      // White space around a value would be dropped by the request function without a word as well.
+      [['headers: { "X-Note": " padded" }'], 'The value of "X-Note" starts or ends with white space.'],
+      [['headers: { "X-Note": "padded " }'], 'The value of "X-Note" starts or ends with white space.'],
+      [['headers: { "X-Note": "\\tpadded" }'], 'The value of "X-Note" starts or ends with white space.'],
+      [['headers: { "X-Note": "   " }'], 'The value of "X-Note" starts or ends with white space.'],
+      [['user_agent: "  name/1.0  "'], 'The value of "User-Agent" starts or ends with white space.'],
     ];
     for (const [lines, sentence] of unsendable) {
       const { clock, network, fetcher } = setup({ scope: scopeWith(...lines) });
@@ -429,31 +524,109 @@ describe("request settings from the scope file", () => {
     }
   });
 
-  test("a tab inside a value, and spaces around it, are fine", async () => {
-    const { network, fetcher } = setup({ scope: scopeWith('headers: { "X-Note": " a\\tb ", "X-Empty": "" }') });
+  test("a tab inside a value is fine, and so are an empty value and characters up to U+00FF", async () => {
+    const { network, fetcher } = setup({
+      scope: scopeWith('headers: { "X-Note": "a\\tb", "X-Empty": "", "X-Latin": "caf\\xE9" }'),
+    });
     network.on("https://www.example.com/a.js", "a();");
     expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
     expect(network.requests[0]?.headers["x-note"]).toBe("a\tb");
     expect(network.requests[0]?.headers["x-empty"]).toBe("");
+    expect(network.requests[0]?.headers["x-latin"]).toBe("caf\xe9");
   });
 
+  test("the first and the last character of a value are checked like the rest", async () => {
+    for (const value of ["\\x01abc", "abc\\x1F", "\\x1Fabc", "abc\\x01", "\\x7Fabc", "abc\\x7F", "\\0", "\\n"]) {
+      const { network, fetcher } = setup({ scope: scopeWith(`headers: { "X-Note": "${value}" }`) });
+      network.on("https://www.example.com/a.js", "a();");
+      expect(await fetcher.get(input("https://www.example.com/a.js")), value).toBeNull();
+      expect(network.requests, value).toEqual([]);
+      expect(fetcher.report().failed[0]?.detail, value).toContain("has a control character");
+    }
+  });
+
+  test("a header the request function of Node owns is not sent, whatever its case", async () => {
+    for (const name of ["Keep-Alive", "keep-alive", "UPGRADE", "Expect", "Sec-Fetch-Mode", "sec-fetch-mode"]) {
+      const { clock, network, fetcher } = setup({ scope: scopeWith(`headers: { "${name}": "x" }`) });
+      network.on("https://www.example.com/a.js", "a();");
+      expect(await fetcher.get(input("https://www.example.com/a.js")), name).toBeNull();
+      expect(network.requests, name).toEqual([]);
+      expect(clock.sleeps, name).toEqual([]);
+      expect(fetcher.report().failed[0]?.detail, name).toBe(
+        `Not requested: the request headers of programme "custom" cannot be sent. "${name}" is a header the HTTP client sets, drops or refuses by itself.`,
+      );
+    }
+  });
+
+  /** What the request function of Node throws when it turns a request down before sending it. */
+  const refusal = (message: string, code: string = "UND_ERR_INVALID_ARG"): Error =>
+    Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(message), { code }) });
+
   test("a request the HTTP client turns down over a header is not tried again, for that address or the next", async () => {
-    const { clock, network, fetcher } = setup({ scope: scopeWith('headers: { "Keep-Alive": "timeout=5" }') });
-    // What the request function of Node throws for a header it does not let a caller set.
-    const refusal = (): Error =>
-      Object.assign(new TypeError("fetch failed"), {
-        cause: Object.assign(new Error("invalid keep-alive header"), { code: "UND_ERR_INVALID_ARG" }),
-      });
-    network.on("https://www.example.com/a.js", refusal).on("https://www.example.com/b.js", refusal);
+    // A name this tool does not know as owned by the client, as another version of Node might treat it.
+    const { clock, network, fetcher } = setup({ scope: scopeWith('headers: { "X-Odd": "1" }') });
+    network
+      .on("https://www.example.com/a.js", () => refusal("invalid x-odd header"))
+      .on("https://www.example.com/b.js", () => refusal("invalid x-odd header"));
     expect(await fetcher.get(input("https://www.example.com/a.js"))).toBeNull();
     expect(await fetcher.get(input("https://www.example.com/b.js"))).toBeNull();
     // One call reached the request function, which sent nothing. There was no second try and no second call.
     expect(network.urls).toEqual(["https://www.example.com/a.js"]);
     expect(fetcher.requestCount).toBe(0);
-    expect(clock.sleeps.filter((sleep) => sleep >= 1000)).toEqual([]);
+    expect(clock.sleeps).toEqual([]);
     expect(fetcher.report().failed.map((failure) => failure.detail)).toEqual([
-      'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid keep-alive header.',
-      'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid keep-alive header.',
+      'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid x-odd header.',
+      'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid x-odd header.',
+    ]);
+  });
+
+  test("addresses that stood in line when the client turned the headers down are not handed over or waited for", async () => {
+    const { clock, network, fetcher } = setup({
+      scope: scopeWith('headers: { "X-Odd": "1" }', "rate_limit: { requests_per_second: 1, concurrency: 1 }"),
+    });
+    const urls = [0, 1, 2, 3, 4, 5].map((i) => `https://www.example.com/${i}.js`);
+    for (const url of urls) network.on(url, () => refusal("invalid x-odd header"));
+    // All at once, as the command line tool starts them.
+    const results = await Promise.all(urls.map((url) => fetcher.get(input(url))));
+    expect(results).toEqual([null, null, null, null, null, null]);
+    expect(network.urls).toEqual([urls[0]]);
+    expect(fetcher.requestCount).toBe(0);
+    expect(clock.time).toBe(0);
+    expect(fetcher.report().failed).toHaveLength(6);
+  });
+
+  test("only a refusal over a header, from the client itself, counts as one", async () => {
+    const others: Array<[label: string, error: unknown, detail: string]> = [
+      ["another code", refusal("invalid x-odd header", "ECONNRESET"), "fetch failed (ECONNRESET)"],
+      ["not about a header", refusal("invalid request path"), "fetch failed (UND_ERR_INVALID_ARG)"],
+      ["no cause", new TypeError("fetch failed"), "fetch failed"],
+      ["not an error", "boom", "boom"],
+    ];
+    for (const [label, error, detail] of others) {
+      expect(clientRefusal(error), label).toBeNull();
+      const { network, fetcher } = setup({ scope: scopeWith('headers: { "X-Odd": "1" }') });
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- a request function may reject with anything
+      network.on("https://www.example.com/a.js", () => Promise.reject(error));
+      expect(await fetcher.get(input("https://www.example.com/a.js")), label).toBeNull();
+      // An error of the network: tried three times in all, and counted.
+      expect(network.requests, label).toHaveLength(3);
+      expect(fetcher.requestCount, label).toBe(3);
+      expect(fetcher.report().failed[0]?.detail, label).toBe(`The request failed after 3 attempts: ${detail}`);
+    }
+    expect(clientRefusal(refusal("invalid keep-alive header"))).toBe("invalid keep-alive header");
+    expect(clientRefusal(refusal("expect header not supported", "UND_ERR_NOT_SUPPORTED"))).toBe(
+      "expect header not supported",
+    );
+  });
+
+  test("a script is asked for as a script and a source map as JSON", async () => {
+    const { network, fetcher } = setup();
+    network.on("https://www.example.com/a.js", "a();").on("https://www.example.com/a.js.map", "{}");
+    await fetcher.get(input("https://www.example.com/a.js"));
+    await fetcher.get({ url: "https://www.example.com/a.js.map", role: "source-map", via: "source-map", from: null });
+    expect(network.requests.map((request) => request.headers["accept"])).toEqual([
+      "application/javascript, text/javascript, */*;q=0.1",
+      "application/json, */*;q=0.1",
     ]);
   });
 

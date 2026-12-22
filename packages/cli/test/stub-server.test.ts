@@ -2,6 +2,7 @@ import type { Report } from "@repo/core";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { clientRefusal } from "../src/net/fetcher.ts";
 import { cleanUp, cli } from "./harness.ts";
 
 /**
@@ -147,12 +148,12 @@ describe("against a local stub server, with real requests", () => {
     expect(report.findings.sourceMaps[0]?.map?.sourcesWithContent).toBe(1);
   });
 
-  test("a header the real HTTP client turns down means nothing is sent, and the report says why", async () => {
-    // The scope file may carry these; the request function of Node refuses to send a request with them.
-    for (const [name, value, reason] of [
-      ["Keep-Alive", "timeout=5", "invalid keep-alive header"],
-      ["Upgrade", "websocket", "invalid upgrade header"],
-      ["Expect", "100-continue", "expect header not supported"],
+  test("a header the HTTP client owns means nothing is sent, and the report says why", async () => {
+    for (const [name, value] of [
+      ["Keep-Alive", "timeout=5"],
+      ["Upgrade", "websocket"],
+      ["Expect", "100-continue"],
+      ["Sec-Fetch-Mode", "navigate"],
     ] as const) {
       const before = inScope.requests.length;
       const base = `http://127.0.0.1:${inScope.port}`;
@@ -168,10 +169,34 @@ describe("against a local stub server, with real requests", () => {
         ["/app.js", "/hop"].map((path) => [
           path,
           "network-error",
-          `Not requested: the request headers of programme "local-stub" cannot be sent. The HTTP client refuses them: ${reason}.`,
+          `Not requested: the request headers of programme "local-stub" cannot be sent. "${name}" is a header the HTTP client sets, drops or refuses by itself.`,
         ]),
       );
       expect(run.code, name).toBe(4);
+    }
+  });
+
+  test("when the real request function turns a request down over a header, that is recognised and nothing was sent", async () => {
+    const url = `http://127.0.0.1:${inScope.port}/app.js`;
+    for (const [name, value] of [
+      ["Keep-Alive", "timeout=5"],
+      ["Upgrade", "websocket"],
+      ["Expect", "100-continue"],
+    ] as const) {
+      const before = inScope.requests.length;
+      let failure: unknown = null;
+      try {
+        await (await fetch(url, { headers: { [name]: value } })).text();
+      } catch (error) {
+        failure = error;
+      }
+      if (failure === null) {
+        // A version of Node that sends this header: then it arrives as it was given.
+        expect(inScope.requests.at(-1)?.headers[name.toLowerCase()], name).toBe(value);
+      } else {
+        expect(clientRefusal(failure), name).toMatch(/header/);
+        expect(inScope.requests.length, name).toBe(before);
+      }
     }
   });
 

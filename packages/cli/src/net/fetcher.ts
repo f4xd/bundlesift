@@ -6,7 +6,7 @@ import type {
   RequestVia,
   UntouchedUrl,
 } from "@repo/core";
-import type { Programme, Scope } from "../scope/scope.ts";
+import { canonicalHostname, type Programme, type Scope } from "../scope/scope.ts";
 import { blockReason, looksLikeHtml, retryAfterMs } from "./block.ts";
 import { HostLimiter, Semaphore, systemClock, type Clock } from "./limiter.ts";
 
@@ -137,7 +137,7 @@ export class ScopedFetcher {
         this.touchNot(url, via, from);
         return null;
       }
-      const host = url.hostname;
+      const host = hostOf(url);
       const stopReason = this.stopped.get(host);
       if (stopReason !== undefined) {
         this.fail(url.href, via, { reason: "host-backed-off", status: null, detail: `Not requested: ${stopReason}` });
@@ -239,7 +239,7 @@ export class ScopedFetcher {
 
   /** One address: rate limit, send, and retry what may pass. */
   private async attempt(url: URL, programme: Programme, role: ResourceRequest["role"]): Promise<Attempt> {
-    const host = url.hostname;
+    const host = hostOf(url);
     // Headers that cannot be sent as the scope file has them are not sent in some other shape.
     // Nothing is requested, and nothing is tried again: the next attempt would end the same way.
     const notSent = (why: string): Attempt => ({
@@ -277,6 +277,12 @@ export class ScopedFetcher {
     for (let attempt = 0; ; attempt++) {
       const backoff = 1000 * 2 ** attempt * (1 + this.clock.random() * 0.25);
       const release = await semaphore.acquire();
+      // The HTTP client may have turned the headers of this programme down while this request stood in line.
+      const turnedDownBefore = this.unsendable.get(programme);
+      if (turnedDownBefore !== undefined) {
+        release();
+        return notSent(turnedDownBefore);
+      }
       let response: Response;
       let handedOver = false;
       try {
@@ -289,6 +295,12 @@ export class ScopedFetcher {
             ok: false,
             failure: { reason: "host-backed-off", status: null, detail: `Not requested: ${stopReason}` },
           };
+        }
+        // Or the headers may have been turned down while it waited.
+        const turnedDown = this.unsendable.get(programme);
+        if (turnedDown !== undefined) {
+          release();
+          return notSent(turnedDown);
         }
         this.requestCount++;
         handedOver = true;
@@ -460,12 +472,15 @@ function requestHeaders(
 ): Headers | string {
   const headers = new Headers();
   for (const [name, value] of [...base, ...Object.entries(own)]) {
-    // A header value is one line of text. The request function would drop a line break at the end without a word.
+    // A header value is one line of text, with nothing around it. The request function would drop a line
+    // break or white space at either end without a word.
     if (hasControlCharacter(value)) {
       return `The value of "${name}" has a control character in it, a line break for example.`;
     }
-    // The request function of Node drops a header of this name without a word.
-    if (name === "__proto__") return `A header named "${name}" cannot be sent.`;
+    if (/^[ \t]|[ \t]$/.test(value)) return `The value of "${name}" starts or ends with white space.`;
+    if (CLIENT_OWNED.has(name.toLowerCase())) {
+      return `"${name}" is a header the HTTP client sets, drops or refuses by itself.`;
+    }
     try {
       headers.set(name, value);
     } catch (error) {
@@ -474,6 +489,15 @@ function requestHeaders(
   }
   return headers;
 }
+
+/**
+ * Headers that the request function of Node does not send as a caller gives
+ * them: it refuses a request that has "Keep-Alive", "Upgrade" or "Expect",
+ * puts its own value in "Sec-Fetch-Mode", and drops "__proto__". The scope
+ * file may name them, since the shared reference does not refuse them; a
+ * request with them is not made.
+ */
+const CLIENT_OWNED = new Set(["keep-alive", "upgrade", "expect", "sec-fetch-mode", "__proto__"]);
 
 /** True for any control character but the tab, which may stand inside a header value. */
 function hasControlCharacter(text: string): boolean {
@@ -486,10 +510,11 @@ function hasControlCharacter(text: string): boolean {
 
 /**
  * What the HTTP client says when it turns a request down before sending it,
- * because of a header it does not let a caller set ("Keep-Alive", "Upgrade"
- * and "Expect" in Node). Null for every other error.
+ * because of a header it does not let a caller set. The known ones are caught
+ * before a request is tried; this is for any other, in this or another
+ * version of Node. Null for every other error.
  */
-function clientRefusal(error: unknown): string | null {
+export function clientRefusal(error: unknown): string | null {
   if (!(error instanceof Error)) return null;
   const cause = (error as { cause?: unknown }).cause;
   if (typeof cause !== "object" || cause === null) return null;
@@ -497,6 +522,22 @@ function clientRefusal(error: unknown): string | null {
   if (code !== "UND_ERR_INVALID_ARG" && code !== "UND_ERR_NOT_SUPPORTED") return null;
   if (typeof message !== "string" || !/\bheader\b/i.test(message)) return null;
   return message;
+}
+
+/**
+ * The host of an address, written one way however the address spells it, so
+ * that a pause or a stop holds for every spelling of a host and the rate is
+ * counted once: a name without its trailing dot, and an IPv4-mapped IPv6
+ * address as the IPv4 address it stands for. This is the form scope is
+ * decided on.
+ */
+export function hostOf(url: URL): string {
+  const canonical = canonicalHostname(url.hostname);
+  if (canonical === null) return url.hostname;
+  if (canonical.kind === "name") return canonical.name;
+  const { version, value } = canonical.address;
+  if (version === 6) return url.hostname;
+  return [24n, 16n, 8n, 0n].map((shift) => Number((value >> shift) & 0xffn)).join(".");
 }
 
 /** An http or https address without credentials, or null. */

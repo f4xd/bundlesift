@@ -132,7 +132,7 @@ The command line tool sends a request only when a scope file allows it.
 - Every address is checked against the scope file before a request is made, and so is every redirect hop before it is followed. A source map is loaded only when its own address is in scope.
 - An address that is out of scope is recorded in `network.seenNotTouched` and nothing is sent to it.
 - Only `GET` requests are made, to `http` and `https` addresses without credentials in them. No cookies are sent.
-- The user agent, headers and rate limit of the programme that owns the host apply. The default is at most two requests a second per host, with jitter, and four requests in flight per programme.
+- The user agent, headers and rate limit of the programme that owns the host apply. The default is at most two requests a second per host, with jitter, and four requests in flight per programme. A host is one host however an address spells it: `example.com.` counts with `example.com`, and an IPv4-mapped IPv6 address with the IPv4 address it stands for.
 - Failed requests are retried with a growing pause. `Retry-After` is honoured.
 - An answer of `429`, a block page or a challenge page means back off: the tool slows down, and when it does not help or the host asks for a long pause it stops requesting that host for the rest of the run and reports it. It does not try to get around a block.
 
@@ -170,11 +170,12 @@ The file is read strictly, so that it means the same to both tools and a typo ca
 
 Where the reference says nothing, this tool does the following:
 
-- The file is read as YAML 1.2, so an unquoted `yes`, `no` or `on` is a string and not a truth value. Put entries that start with `*` in quotes, and anything another YAML reader could take for a number or a date. A tag or a directive the reader does not know, a second document in the file and a key that is not a string are errors.
-- IPv6 addresses are written without brackets, and IPv4 addresses as four decimal numbers. A range of IPv4-mapped addresses (`::ffff:192.0.2.0/124`) is the IPv4 range it stands for, as a single mapped address is.
+- The file is read as YAML 1.2, so an unquoted `yes`, `no` or `on` is a string and not a truth value. Put entries that start with `*` in quotes, and anything another YAML reader could take for a number or a date. A `%YAML` line that asks for another version, a tag or a directive the reader does not know, a second document in the file and a key that is not a string are errors.
+- IPv6 addresses are written without brackets, and IPv4 addresses as four decimal numbers. A range of IPv4-mapped addresses (`::ffff:192.0.2.0/124`) is the IPv4 range it stands for, as a single mapped address is. An entry with a control character in it is an error, like one with white space.
 - The name of a programme and `user_agent` must be strings. A blank `user_agent` means the default of the tool.
-- A header value that loads but cannot be sent as it is written, one with a line break for example, is never sent in another shape: nothing is requested for that programme, and the report says why. The same goes for a header the HTTP client of Node refuses to send, such as `Keep-Alive`, `Upgrade` or `Expect`.
+- A header value that loads but cannot be sent exactly as it is written, one with a line break or with white space at either end, is never sent in another shape: nothing is requested for that programme, and the report says why. The same goes for a header that the HTTP client of Node sets, drops or refuses by itself: `Keep-Alive`, `Upgrade`, `Expect` and `Sec-Fetch-Mode`.
 - When two names in `headers` differ only by case, or one of them is `User-Agent` or `Accept`, the later one is sent and the earlier one is not.
+- The HTTP client adds headers of its own to every request (`Connection`, `Accept-Language`, `Accept-Encoding`, `Sec-Fetch-Mode`). Next to a conditional header such as `If-None-Match` it adds `Cache-Control` and `Pragma`, and next to `Range` it adds `identity` to `Accept-Encoding`.
 
 The shared conformance cases are in [`packages/cli/test/fixtures/scope-cases.json`](packages/cli/test/fixtures/scope-cases.json) and the test suite runs every one of them: hosts in and out of scope, files that must be refused, files that must load, and redirects.
 

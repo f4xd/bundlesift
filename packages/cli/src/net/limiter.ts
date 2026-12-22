@@ -6,9 +6,25 @@ export interface Clock {
   random(): number;
 }
 
+/** The longest wait a timer of the platform takes. Asked for more, it fires at once. */
+export const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * Waits in steps that a timer can take. A very low rate in a scope file asks
+ * for a very long wait, and one timer would cut that to no wait at all.
+ */
+export async function sleepInSteps(milliseconds: number, timer: (step: number) => Promise<void>): Promise<void> {
+  let left = milliseconds;
+  while (left > 0) {
+    const step = Math.min(left, LONGEST_TIMER_MS);
+    await timer(step);
+    left -= step;
+  }
+}
+
 export const systemClock: Clock = {
   now: () => Date.now(),
-  sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  sleep: (milliseconds) => sleepInSteps(milliseconds, (step) => new Promise((resolve) => setTimeout(resolve, step))),
   random: () => Math.random(),
 };
 
