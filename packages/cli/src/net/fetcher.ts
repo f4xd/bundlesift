@@ -1,0 +1,459 @@
+import type {
+  DownloadedResource,
+  FailedRequest,
+  NetworkReport,
+  RequestFailureReason,
+  RequestVia,
+  UntouchedUrl,
+} from "@repo/core";
+import type { Programme, Scope } from "../scope/scope.ts";
+import { blockReason, looksLikeHtml, retryAfterMs } from "./block.ts";
+import { HostLimiter, Semaphore, systemClock, type Clock } from "./limiter.ts";
+
+export interface FetcherOptions {
+  scope: Scope;
+  /** User agent for programmes that do not set their own. */
+  userAgent: string;
+  fetch?: typeof fetch;
+  clock?: Clock;
+  timeoutMs?: number;
+  maxRedirects?: number;
+  /** Extra attempts after the first, for errors that may pass. */
+  retries?: number;
+  maxBytes?: number;
+  /** The longest pause a host may ask for before the tool gives up on it instead. */
+  maxRetryAfterMs?: number;
+  log?: (message: string) => void;
+}
+
+export interface ResourceRequest {
+  url: string;
+  role: "script" | "source-map";
+  via: RequestVia;
+  /** The address that led to this one. */
+  from: string | null;
+}
+
+export interface Downloaded {
+  url: string;
+  finalUrl: string;
+  body: string;
+  headers: Headers;
+}
+
+interface Failure {
+  reason: RequestFailureReason;
+  status: number | null;
+  detail: string;
+}
+
+/** A successful attempt still holds its concurrency slot: the caller releases it once the body is dealt with. */
+type Attempt = { ok: true; response: Response; release: () => void } | { ok: false; failure: Failure };
+
+const REFUSALS_BEFORE_STOP = 3;
+const PEEK_BYTES = 4096;
+
+/**
+ * The only code in this tool that sends requests. Every address, and every
+ * redirect hop, is checked against the scope file first. An address that is
+ * out of scope is written down as seen, not touched, and nothing is sent to
+ * it. A host that answers with rate limiting or a block is left alone for the
+ * rest of the run.
+ */
+export class ScopedFetcher {
+  private readonly scope: Scope;
+  private readonly userAgent: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly clock: Clock;
+  private readonly timeoutMs: number;
+  private readonly maxRedirects: number;
+  private readonly retries: number;
+  private readonly maxBytes: number;
+  private readonly maxRetryAfterMs: number;
+  private readonly log: (message: string) => void;
+  private readonly limiter: HostLimiter;
+  private readonly semaphores = new Map<Programme, Semaphore>();
+  /** Hosts the tool has stopped asking, with the reason. */
+  private readonly stopped = new Map<string, string>();
+  private readonly refusals = new Map<string, number>();
+  private readonly seen = new Set<string>();
+
+  private readonly downloaded: DownloadedResource[] = [];
+  private readonly untouched: UntouchedUrl[] = [];
+  private readonly failed: FailedRequest[] = [];
+  /** How many requests were actually sent. */
+  requestCount = 0;
+
+  constructor(options: FetcherOptions) {
+    this.scope = options.scope;
+    this.userAgent = options.userAgent;
+    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.clock = options.clock ?? systemClock;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.maxRedirects = options.maxRedirects ?? 5;
+    this.retries = options.retries ?? 2;
+    this.maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
+    this.maxRetryAfterMs = options.maxRetryAfterMs ?? 120_000;
+    this.log = options.log ?? (() => undefined);
+    this.limiter = new HostLimiter(this.clock);
+  }
+
+  /** What happened on the network, in a stable order. */
+  report(): NetworkReport {
+    const byUrl = <T extends { url: string }>(items: T[]): T[] =>
+      [...items].sort((a, b) => (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+    return {
+      programmes: this.scope.programmes.map((programme) => programme.name),
+      downloaded: byUrl(this.downloaded),
+      seenNotTouched: byUrl(this.untouched),
+      failed: byUrl(this.failed),
+    };
+  }
+
+  /**
+   * Retrieves one resource, following redirects that stay in scope. Returns
+   * null when nothing was retrieved; the reason is then in the report.
+   */
+  async get(request: ResourceRequest): Promise<Downloaded | null> {
+    let current = request.url;
+    let via = request.via;
+    let from = request.from;
+    const redirects: string[] = [];
+
+    for (let hop = 0; ; hop++) {
+      const url = parseHttpUrl(current);
+      if (url === null) {
+        this.fail(current, via, {
+          reason: "invalid-url",
+          status: null,
+          detail: "Not an http or https address, or it carries credentials.",
+        });
+        return null;
+      }
+      const programme = this.scope.matchUrl(url);
+      if (programme === null) {
+        this.touchNot(url, via, from);
+        return null;
+      }
+      const host = url.hostname;
+      const stopReason = this.stopped.get(host);
+      if (stopReason !== undefined) {
+        this.fail(url.href, via, { reason: "host-backed-off", status: null, detail: `Not requested: ${stopReason}` });
+        return null;
+      }
+
+      const attempt = await this.attempt(url, programme, request.role);
+      if (!attempt.ok) {
+        this.fail(url.href, via, attempt.failure);
+        return null;
+      }
+      const { response } = attempt;
+      const status = response.status;
+      try {
+        if (status >= 300 && status < 400 && status !== 304) {
+          await discard(response);
+          const location = response.headers.get("location");
+          if (location === null) {
+            this.fail(url.href, via, { reason: "http-error", status, detail: "A redirect without a Location header." });
+            return null;
+          }
+          if (hop >= this.maxRedirects) {
+            this.fail(url.href, via, {
+              reason: "too-many-redirects",
+              status,
+              detail: `More than ${this.maxRedirects} redirects.`,
+            });
+            return null;
+          }
+          let next: string;
+          try {
+            next = new URL(location, url).href;
+          } catch {
+            this.fail(url.href, via, {
+              reason: "invalid-url",
+              status,
+              detail: "The redirect target is not a valid address.",
+            });
+            return null;
+          }
+          // The next hop is checked against scope at the top of the loop, before anything is sent to it.
+          redirects.push(next);
+          from = url.href;
+          via = "redirect";
+          current = next;
+          continue;
+        }
+
+        if (status < 200 || status >= 300) {
+          await discard(response);
+          this.fail(url.href, via, { reason: "http-error", status, detail: `The host answered ${status}.` });
+          return null;
+        }
+
+        const body = await this.readBody(response);
+        if (body === null) {
+          this.fail(url.href, via, {
+            reason: "too-large",
+            status,
+            detail: `The answer is larger than ${this.maxBytes} bytes.`,
+          });
+          return null;
+        }
+        const start = body.text.slice(0, PEEK_BYTES);
+        const blocked = blockReason(status, response.headers, start);
+        if (blocked !== null) {
+          this.stop(host, blocked);
+          this.fail(url.href, via, {
+            reason: "blocked",
+            status,
+            detail: `${blocked} The tool stopped requesting this host.`,
+          });
+          return null;
+        }
+        if (looksLikeHtml(response.headers, start)) {
+          this.fail(url.href, via, {
+            reason: "not-javascript",
+            status,
+            detail: `The answer is an HTML page (content type "${response.headers.get("content-type") ?? "none"}").`,
+          });
+          return null;
+        }
+
+        this.downloaded.push({
+          url: request.url,
+          finalUrl: url.href,
+          status,
+          bytes: body.bytes,
+          programme: programme.name,
+          redirects,
+          role: request.role,
+        });
+        return { url: request.url, finalUrl: url.href, body: body.text, headers: response.headers };
+      } finally {
+        attempt.release();
+      }
+    }
+  }
+
+  /** One address: rate limit, send, and retry what may pass. */
+  private async attempt(url: URL, programme: Programme, role: ResourceRequest["role"]): Promise<Attempt> {
+    const host = url.hostname;
+    const headers: Record<string, string> = {
+      "User-Agent": programme.request.userAgent ?? this.userAgent,
+      Accept:
+        role === "source-map" ? "application/json, */*;q=0.1" : "application/javascript, text/javascript, */*;q=0.1",
+      ...programme.request.headers,
+    };
+    let semaphore = this.semaphores.get(programme);
+    if (semaphore === undefined) {
+      semaphore = new Semaphore(programme.request.concurrency);
+      this.semaphores.set(programme, semaphore);
+    }
+
+    for (let attempt = 0; ; attempt++) {
+      const backoff = 1000 * 2 ** attempt * (1 + this.clock.random() * 0.25);
+      const release = await semaphore.acquire();
+      let response: Response;
+      try {
+        await this.limiter.wait(host, programme.request.requestsPerSecond);
+        // Another request may have got this host stopped while this one waited for its turn.
+        const stopReason = this.stopped.get(host);
+        if (stopReason !== undefined) {
+          release();
+          return {
+            ok: false,
+            failure: { reason: "host-backed-off", status: null, detail: `Not requested: ${stopReason}` },
+          };
+        }
+        this.requestCount++;
+        this.log(`GET ${url.href}`);
+        response = await this.fetchImpl(url.href, {
+          method: "GET",
+          headers,
+          redirect: "manual",
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
+      } catch (error) {
+        release();
+        const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+        if (attempt < this.retries) {
+          await this.clock.sleep(backoff);
+          continue;
+        }
+        return {
+          ok: false,
+          failure: {
+            reason: timedOut ? "timeout" : "network-error",
+            status: null,
+            detail: timedOut
+              ? `No answer within ${Math.round(this.timeoutMs / 1000)} seconds, after ${attempt + 1} attempts.`
+              : `The request failed after ${attempt + 1} attempts: ${describeError(error)}`,
+          },
+        };
+      }
+
+      const status = response.status;
+      if (status === 429 || (status === 503 && response.headers.has("retry-after"))) {
+        await discard(response);
+        release();
+        const asked = retryAfterMs(response.headers.get("retry-after"), this.clock.now());
+        const pause = Math.max(asked ?? 0, backoff);
+        this.limiter.slowDown(host);
+        if (attempt < this.retries && pause <= this.maxRetryAfterMs) {
+          this.log(
+            `${host} answered ${status}; waiting ${Math.ceil(pause / 1000)} s before trying again at a lower rate`,
+          );
+          this.limiter.pause(host, pause);
+          await this.clock.sleep(pause);
+          continue;
+        }
+        const detail =
+          asked !== null && asked > this.maxRetryAfterMs
+            ? `The host answered ${status} and asked for a pause of ${Math.ceil(asked / 1000)} seconds.`
+            : `The host kept answering ${status} after ${attempt + 1} attempts.`;
+        this.stop(host, `${host} is rate limiting the tool.`);
+        return {
+          ok: false,
+          failure: { reason: "rate-limited", status, detail: `${detail} The tool stopped requesting this host.` },
+        };
+      }
+
+      if (status === 401 || status === 403 || status === 406 || status === 503) {
+        const start = await peek(response);
+        const blocked = blockReason(status, response.headers, start);
+        const refusals = status === 503 ? 0 : (this.refusals.get(host) ?? 0) + 1;
+        this.refusals.set(host, refusals);
+        if (blocked !== null || refusals >= REFUSALS_BEFORE_STOP) {
+          release();
+          const why = blocked ?? `${host} refused ${refusals} requests in a row.`;
+          this.stop(host, why);
+          return {
+            ok: false,
+            failure: { reason: "blocked", status, detail: `${why} The tool stopped requesting this host.` },
+          };
+        }
+        if (status !== 503) {
+          release();
+          return { ok: false, failure: { reason: "http-error", status, detail: `The host answered ${status}.` } };
+        }
+      } else {
+        this.refusals.set(host, 0);
+      }
+
+      if (status >= 500 && status !== 501 && status !== 505) {
+        await discard(response);
+        release();
+        if (attempt < this.retries) {
+          await this.clock.sleep(backoff);
+          continue;
+        }
+        return {
+          ok: false,
+          failure: {
+            reason: "http-error",
+            status,
+            detail: `The host answered ${status} on each of ${attempt + 1} attempts.`,
+          },
+        };
+      }
+      return { ok: true, response, release };
+    }
+  }
+
+  private async readBody(response: Response): Promise<{ text: string; bytes: number } | null> {
+    const declared = Number(response.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > this.maxBytes) {
+      await discard(response);
+      return null;
+    }
+    if (response.body === null) return { text: "", bytes: 0 };
+    const reader = response.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > this.maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { text: new TextDecoder("utf-8").decode(bytes), bytes: total };
+  }
+
+  private stop(host: string, reason: string): void {
+    if (!this.stopped.has(host)) {
+      this.stopped.set(host, reason);
+      this.log(`Backing off from ${host}: ${reason}`);
+    }
+  }
+
+  private touchNot(url: URL, via: RequestVia, from: string | null): void {
+    const key = `${via} ${url.href} ${from ?? ""}`;
+    if (this.seen.has(key)) return;
+    this.seen.add(key);
+    this.untouched.push({ url: url.href, host: url.hostname, via, from });
+    this.log(`Out of scope, not requested: ${url.href}`);
+  }
+
+  private fail(url: string, via: RequestVia, failure: Failure): void {
+    this.failed.push({ url, reason: failure.reason, status: failure.status, detail: failure.detail, via });
+    this.log(`Failed: ${url} (${failure.reason})`);
+  }
+}
+
+/** An http or https address without credentials, or null. */
+export function parseHttpUrl(address: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.hostname === "") return null;
+  url.hash = "";
+  return url;
+}
+
+async function discard(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Nothing to do: the body is gone either way.
+  }
+}
+
+/** Reads the start of a body to look for a block page. The rest is dropped. */
+async function peek(response: Response): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader() as ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    const { value } = await reader.read();
+    return value === undefined ? "" : new TextDecoder("utf-8").decode(value.subarray(0, PEEK_BYTES));
+  } catch {
+    return "";
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
+function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as { cause?: unknown }).cause;
+  const code = typeof cause === "object" && cause !== null ? (cause as { code?: unknown }).code : undefined;
+  return typeof code === "string" ? `${error.message} (${code})` : error.message;
+}
