@@ -166,7 +166,7 @@ The file is read strictly, so that it means the same to both tools and a typo ca
 
 - an unknown key at any level, a key that appears twice in one mapping, and a key with nothing after it;
 - a missing `version`, or one that is not the plain number `1`; no programmes; a programme without an `include` entry;
-- a programme name that is not 1 to 100 printable characters long, counted as Unicode code points, once the white space around it is taken off, and two programmes whose names are then the same;
+- a programme name that is not 1 to 100 printable characters long, counted as Unicode code points, once the white space around it is taken off, and two programmes whose names are then the same. White space is U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000, and nothing else: U+001C to U+001F and the byte order mark U+FEFF stay in the name, also at its edge, and the name is then refused because they do not print;
 - an `include` or `exclude` that is not a list of strings;
 - an entry that is not a bare host, a wildcard, an IP address or a range in its plain form: one with a scheme, a port, a path, credentials or white space; a `*` anywhere but as the whole leftmost label; a range with bits set beyond its prefix length (`192.0.2.1/28`) or with a netmask after the slash; an address in square brackets; an IPv4-mapped IPv6 address or range; `*.` in front of an IP address; an address or a range followed by a dot (`192.0.2.1.`);
 - an entry that is not ASCII. A name with other letters is written in its `xn--` form; a label that starts with `xn--` is compared as it is written, and is not decoded or checked;

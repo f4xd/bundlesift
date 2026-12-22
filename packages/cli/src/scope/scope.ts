@@ -400,11 +400,17 @@ function lineProblem(text: string): string | null {
   return null;
 }
 
-/** What counts as white space around a programme name (rule 22). None of it is above U+FFFF. */
+/**
+ * What counts as white space around a programme name: the list of rule 22,
+ * and nothing else. The separators U+001C to U+001F and the byte order mark
+ * are not on it, though some software takes them for white space. At the
+ * edge of a name they stay, and the name is then refused because they do not
+ * print. None of the list is above U+FFFF.
+ */
 function isEdgeSpace(code: number): boolean {
   return (
     (code >= 0x09 && code <= 0x0d) ||
-    (code >= 0x1c && code <= 0x20) ||
+    code === 0x20 ||
     code === 0x85 ||
     code === 0xa0 ||
     code === 0x1680 ||

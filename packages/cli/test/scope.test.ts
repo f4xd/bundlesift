@@ -114,8 +114,8 @@ describe("shared conformance cases", () => {
       "valid_files",
     ]);
     expect(cases.match).toHaveLength(65);
-    expect(cases.invalid_files).toHaveLength(149);
-    expect(cases.valid_files).toHaveLength(27);
+    expect(cases.invalid_files).toHaveLength(154);
+    expect(cases.valid_files).toHaveLength(29);
     expect(cases.redirects).toHaveLength(3);
   });
 
@@ -129,6 +129,7 @@ describe("shared conformance cases", () => {
     const reserved = "is a word that YAML may read as something other than a string";
     const block = 'name: is written as a block, after "|" or ">"';
     const hexadecimal = "ends in a label that is a hexadecimal number";
+    const noPrint = "programmes[0].name: has a character in it that does not print (";
     const tab = (line: number): string =>
       `The file has a tab at line ${line} that is not inside a quoted string or a comment.`;
     const glued = (line: number): string =>
@@ -268,6 +269,12 @@ describe("shared conformance cases", () => {
       "comment directly after a single-quoted value": glued(3),
       "comment directly after a closing brace": glued(5),
       "comment directly after a comma": glued(4),
+      "name with U+001C at its edge, which is not white space and does not print": noPrint,
+      "name with U+001F at its edge, which is not white space and does not print": noPrint,
+      "name with a byte order mark at its edge, which is not white space and does not print": noPrint,
+      "name with a zero width space at its edge, which is not white space and does not print": noPrint,
+      "names that differ only by a next-line character (U+0085) at the edge are duplicates":
+        'programmes[1].name: "abc" is already the name of programmes[0]',
       ...Object.fromEntries(
         [
           ...["Fastly-Client-IP", "X-Cluster-Client-IP", "X-Forwarded", "Forwarded-For", "X-Forwarded-Proto"],
@@ -1035,6 +1042,54 @@ describe("lists, keys and names, rules 11, 12, 21, 22, 25 and 26", () => {
     expect(problems(file(["alpha", "Alpha", "al pha", "alpha."]))).toEqual([]);
     // The name that is kept is the one without the white space around it.
     expect(parseScope(file(["  Example programme 2026  "])).programmes[0]?.name).toBe("Example programme 2026");
+
+    // White space is the list of rule 22 and nothing else. Each character of it is taken off either end, so
+    // a name with it there is the same name, and a name of nothing else is empty.
+    const white = [
+      ...[0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0x85, 0xa0, 0x1680],
+      ...Array.from({ length: 11 }, (_, index) => 0x2000 + index),
+      ...[0x2028, 0x2029, 0x202f, 0x205f, 0x3000],
+    ];
+    expect(white).toHaveLength(25);
+    for (const code of white) {
+      const space = String.fromCodePoint(code);
+      const where = `U+${code.toString(16)}`;
+      expect(parseScope(file([`${space}abc${space}`])).programmes[0]?.name, where).toBe("abc");
+      // Only the ends are taken off. Inside a name the character stays, and none but the plain space prints.
+      const inside = problems(file([`${space}${space}a${space}b${space}`]));
+      if (code === 0x20) expect(inside, where).toEqual([]);
+      else expect(inside[0], where).toContain("programmes[0].name: has a character in it that does not print (");
+      expect(problems(file(["abc", `${space}abc`, `abc${space}`])), where).toEqual([
+        'programmes[1].name: "abc" is already the name of programmes[0].',
+        'programmes[2].name: "abc" is already the name of programmes[0].',
+      ]);
+      expect(problems(file([`${space}${space}`])), where).toEqual([
+        "programmes[0].name: is empty. A name has 1 to 100 printable characters.",
+      ]);
+    }
+    const all = white.map((code) => String.fromCodePoint(code)).join("");
+    expect(parseScope(file([`${all}abc${all}`])).programmes[0]?.name).toBe("abc");
+    // Anything else stays in the name, at its edge too, and what does not print makes the name an error:
+    // the separators U+001C to U+001F, which some software takes for white space, the byte order mark and
+    // the other characters of no width, and the control characters.
+    const stays = [
+      ...[0x1c, 0x1d, 0x1e, 0x1f, 0xfeff, 0x200b, 0x200c, 0x200d, 0x2060, 0x180e],
+      ...[0x00, 0x08, 0x0e, 0x1b, 0x7f, 0x80, 0x84, 0x86, 0x9f, 0xad, 0x061c, 0x200e, 0x202e],
+    ];
+    for (const code of stays) {
+      const character = String.fromCodePoint(code);
+      const where = `U+${code.toString(16)}`;
+      for (const name of [`${character}abc`, `abc${character}`, ` ${character} abc `, `abc ${character}`, character]) {
+        const found = problems(file([name]));
+        expect(found, where).toHaveLength(1);
+        expect(found[0], where).toContain("programmes[0].name: has a character in it that does not print (");
+      }
+      // Such a name is no second writing of the name without the character: it is refused for the character.
+      const found = problems(file(["abc", `${character}abc`, `abc${character}`]));
+      expect(found, where).toHaveLength(2);
+      expect(found[0], where).toContain("programmes[1].name: has a character in it that does not print (");
+      expect(found[1], where).toContain("programmes[2].name: has a character in it that does not print (");
+    }
 
     // One to a hundred characters, counted as characters and not as the two halves some are stored in.
     expect(problems(file(["x".repeat(100)]))).toEqual([]);

@@ -55,6 +55,7 @@ const VALUES = [
   ...["-bad-.example.net", "192.0.2.0/255.255.255.0", "*.192.0.2.1", "caf\\xE9", "a\\nb", " a", "a ", "x\\x07"],
   ...["X-Real-IP", "Connection", "Transfer-Encoding", "Via", "Keep-Alive", "TE", "x-research", "x forwarded", "7"],
   ...["X-Forwarded-Proto", "X-Host", "X-Hostname", "X-ClientIP", "X-Zip", "a.0x1f", "a.0xg", "example.0X"],
+  ...["\\x1ca", "a\\x1f", "\\x85a\\xa0"],
   ...["xn--bcher-kva.example", "xn--a.example", "b\u{fc}cher.example", "\u{ff10}.example.net", "0x7f", "0x7f.example"],
   ...["example.123", "a-.example.net", "3221225985", "192.0.2.01", "yes", "No", "1000", "0.001", "a\\x85b", "a\\Lb"],
 ];
@@ -203,10 +204,9 @@ function entryProblems(entry: unknown): string[] {
   return hostNameProblems(name);
 }
 
-/** Rule 22: what Python strips from the ends of a string, and what it calls printable. */
+/** Rule 22: the white space that is taken off the ends of a name. It is this list and nothing else. */
 function trimmedName(name: string): string {
-  const edge =
-    "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}]";
+  const edge = "[\\t-\\r\\x20\\x85\\xa0\\u{1680}\\u{2000}-\\u{200a}\\u{2028}\\u{2029}\\u{202f}\\u{205f}\\u{3000}]";
   return name.replace(new RegExp(`^${edge}+|${edge}+$`, "gu"), "");
 }
 
