@@ -157,16 +157,26 @@ programmes:
         concurrency: 4
 ```
 
-The full reference, shared with the recon tool, is in [`docs/scope-file.md`](docs/scope-file.md). In short: hosts are compared without regard to case, in their ASCII form, without port or trailing dot; the first programme in the file that includes a host and does not exclude it owns it; a host name never matches an IP entry, because names are not resolved to decide scope; unknown keys are errors at every level; headers that spoof origin or identity (`X-Forwarded-For` and the like) are refused when the file is loaded.
+The full reference, shared with the recon tool, is in [`docs/scope-file.md`](docs/scope-file.md). In short: hosts are compared without regard to case, in their ASCII form, without port or trailing dot; the first programme in the file that includes a host and does not exclude it owns it; a host name never matches an IP entry, because names are not resolved to decide scope; an IPv4-mapped IPv6 address counts as the IPv4 address it stands for.
 
-Where the reference leaves a choice, this tool takes the stricter one, and says so here:
+The file is read strictly, so that it means the same to both tools and a typo cannot change what is in scope. A file with a problem is refused as a whole, the problems are listed with their place, and no request is made. These are errors:
 
-- A `Host` header in `request.headers` is refused too. It would send a request to a host the scope check never saw.
-- An IP range with bits set beyond its prefix length (`192.0.2.1/28`) is an error and is not rounded down.
-- An IPv4-mapped IPv6 address counts as the IPv4 address it stands for, for include and exclude alike.
-- A fractional `concurrency` is rounded down, and never below one.
+- an unknown key at any level, a key that appears twice in one mapping, two programmes with the same name;
+- a missing or unsupported `version`, no programmes, a programme without a name or without an `include` entry;
+- an `include` or `exclude` that is not a list of strings, and a key with no value (`exclude:` on its own);
+- an entry that is not a bare host, a wildcard, an IP address or a range: one with a scheme, a port, a path, credentials or white space, a `*` anywhere but as the whole leftmost label, a range with bits set beyond its prefix length (`192.0.2.1/28`);
+- a header that spoofs origin or identity (`X-Forwarded-For` and the like), a header the HTTP client sets itself (`Host`, `Content-Length`, `Transfer-Encoding`, `Connection`), a header name that is not an HTTP token, a header value that is not a string (write `"7"`, not `7`);
+- a `requests_per_second` that is not a positive number, and a `concurrency` that is not a positive whole number. A rate may be fractional (`0.5` is one request every two seconds); a concurrency may not.
 
-The shared conformance cases are in [`packages/cli/test/fixtures/scope-cases.json`](packages/cli/test/fixtures/scope-cases.json) and the test suite runs every one of them.
+Where the reference says nothing, this tool does the following:
+
+- The file is read as YAML 1.2, so an unquoted `yes`, `no` or `on` is a string and not a truth value. Put entries that start with `*` in quotes, and anything another YAML reader could take for a number or a date. A tag or a directive the reader does not know, a second document in the file and a key that is not a string are errors.
+- IPv6 addresses are written without brackets, and IPv4 addresses as four decimal numbers. A range of IPv4-mapped addresses (`::ffff:192.0.2.0/124`) is the IPv4 range it stands for, as a single mapped address is.
+- The name of a programme and `user_agent` must be strings. A blank `user_agent` means the default of the tool.
+- A header value that loads but cannot be sent as it is written, one with a line break for example, is never sent in another shape: nothing is requested for that programme, and the report says why. The same goes for a header the HTTP client of Node refuses to send, such as `Keep-Alive`, `Upgrade` or `Expect`.
+- When two names in `headers` differ only by case, or one of them is `User-Agent` or `Accept`, the later one is sent and the earlier one is not.
+
+The shared conformance cases are in [`packages/cli/test/fixtures/scope-cases.json`](packages/cli/test/fixtures/scope-cases.json) and the test suite runs every one of them: hosts in and out of scope, files that must be refused, files that must load, and redirects.
 
 ## Diff mode
 

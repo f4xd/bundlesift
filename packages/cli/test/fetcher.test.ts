@@ -3,11 +3,13 @@ import { ScopedFetcher, parseHttpUrl, type ResourceRequest } from "../src/net/fe
 import { parseScope } from "../src/scope/scope.ts";
 import { FakeClock, FakeNetwork, redirect, SCOPE, script, status } from "./support.ts";
 
-function setup(options: { retries?: number; maxRedirects?: number; maxBytes?: number; chance?: number } = {}) {
+function setup(
+  options: { retries?: number; maxRedirects?: number; maxBytes?: number; chance?: number; scope?: string } = {},
+) {
   const clock = new FakeClock(options.chance ?? 0);
   const network = new FakeNetwork(clock);
   const fetcher = new ScopedFetcher({
-    scope: parseScope(SCOPE),
+    scope: parseScope(options.scope ?? SCOPE),
     userAgent: "tool-default/0.0",
     fetch: network.fetch,
     clock,
@@ -330,6 +332,125 @@ describe("answers that mean slow down or stop", () => {
       "host-backed-off",
       "host-backed-off",
     ]);
+  });
+});
+
+describe("request settings from the scope file", () => {
+  /** One programme for www.example.com with the given request lines, and one without any for app.example.org. */
+  const scopeWith = (...lines: string[]): string =>
+    [
+      "version: 1",
+      "programmes:",
+      "  - name: custom",
+      '    include: ["www.example.com"]',
+      "    request:",
+      ...lines.map((line) => `      ${line}`),
+      "  - name: plain",
+      '    include: ["app.example.org"]',
+    ].join("\n");
+
+  test("a blank user agent means the default of the tool", async () => {
+    for (const blank of ['""', '"   "']) {
+      const { network, fetcher } = setup({ scope: scopeWith(`user_agent: ${blank}`) });
+      network.on("https://www.example.com/a.js", "a();");
+      expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
+      expect(network.requests[0]?.headers["user-agent"], blank).toBe("tool-default/0.0");
+    }
+  });
+
+  test("a header of the programme replaces the one of the tool, whatever its case, and the later one wins", async () => {
+    const { network, fetcher } = setup({
+      scope: scopeWith(
+        'user_agent: "from-user-agent/1"',
+        'headers: { "user-agent": "from-headers/2", "ACCEPT": "text/plain", "X-A": "1", "x-a": "2", "constructor": "c" }',
+      ),
+    });
+    network.on("https://www.example.com/a.js", "a();");
+    expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
+    // No header is sent twice and none is merged into a list of values.
+    expect(network.requests[0]?.headers).toEqual({
+      "user-agent": "from-headers/2",
+      accept: "text/plain",
+      "x-a": "2",
+      constructor: "c",
+    });
+  });
+
+  test("a value that cannot be sent as it is written is never sent in another shape", async () => {
+    const unsendable: Array<[lines: string[], sentence: string]> = [
+      [['headers: { "X-Note": "first\\nsecond" }'], 'The value of "X-Note" has a control character'],
+      [['headers: { "X-Note": "a\\r\\nX-Injected: 1" }'], 'The value of "X-Note" has a control character'],
+      // A line break at the end would be dropped by the request function without a word.
+      [['headers: { "X-Note": "handle\\n" }'], 'The value of "X-Note" has a control character'],
+      [["headers:", "  X-Note: |", "    handle"], 'The value of "X-Note" has a control character'],
+      [['headers: { "X-Note": "a\\0b" }'], 'The value of "X-Note" has a control character'],
+      [['headers: { "X-Note": "a\\x01b" }'], 'The value of "X-Note" has a control character'],
+      [['headers: { "X-Note": "a\\x7Fb" }'], 'The value of "X-Note" has a control character'],
+      [['user_agent: "name/1\\r\\nX-Injected: 1"'], 'The value of "User-Agent" has a control character'],
+      [['headers: { "X-Note": "\\u65E5\\u672C" }'], 'The value of "X-Note" is refused'],
+      [['headers: { "__proto__": "x" }'], 'A header named "__proto__" cannot be sent.'],
+    ];
+    for (const [lines, sentence] of unsendable) {
+      const { clock, network, fetcher } = setup({ scope: scopeWith(...lines) });
+      network.on("https://www.example.com/a.js", "a();").on("https://app.example.org/b.js", "b();");
+      expect(await fetcher.get(input("https://www.example.com/a.js")), sentence).toBeNull();
+      expect(await fetcher.get(input("https://www.example.com/b.js")), sentence).toBeNull();
+      // Nothing was sent to the host of that programme, and nothing was waited for or tried again.
+      expect(network.requests, sentence).toEqual([]);
+      expect(fetcher.requestCount).toBe(0);
+      expect(clock.sleeps).toEqual([]);
+      const failed = fetcher.report().failed;
+      expect(failed.map((failure) => [failure.url, failure.reason, failure.status])).toEqual([
+        ["https://www.example.com/a.js", "network-error", null],
+        ["https://www.example.com/b.js", "network-error", null],
+      ]);
+      expect(failed[0]?.detail).toContain('Not requested: the request headers of programme "custom" cannot be sent.');
+      expect(failed[0]?.detail).toContain(sentence);
+      // The other programme is not affected.
+      expect((await fetcher.get(input("https://app.example.org/b.js")))?.body).toBe("b();");
+      expect(network.hosts).toEqual(["app.example.org"]);
+    }
+  });
+
+  test("a tab inside a value, and spaces around it, are fine", async () => {
+    const { network, fetcher } = setup({ scope: scopeWith('headers: { "X-Note": " a\\tb ", "X-Empty": "" }') });
+    network.on("https://www.example.com/a.js", "a();");
+    expect((await fetcher.get(input("https://www.example.com/a.js")))?.body).toBe("a();");
+    expect(network.requests[0]?.headers["x-note"]).toBe("a\tb");
+    expect(network.requests[0]?.headers["x-empty"]).toBe("");
+  });
+
+  test("a request the HTTP client turns down over a header is not tried again, for that address or the next", async () => {
+    const { clock, network, fetcher } = setup({ scope: scopeWith('headers: { "Keep-Alive": "timeout=5" }') });
+    // What the request function of Node throws for a header it does not let a caller set.
+    const refusal = (): Error =>
+      Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("invalid keep-alive header"), { code: "UND_ERR_INVALID_ARG" }),
+      });
+    network.on("https://www.example.com/a.js", refusal).on("https://www.example.com/b.js", refusal);
+    expect(await fetcher.get(input("https://www.example.com/a.js"))).toBeNull();
+    expect(await fetcher.get(input("https://www.example.com/b.js"))).toBeNull();
+    // One call reached the request function, which sent nothing. There was no second try and no second call.
+    expect(network.urls).toEqual(["https://www.example.com/a.js"]);
+    expect(fetcher.requestCount).toBe(0);
+    expect(clock.sleeps.filter((sleep) => sleep >= 1000)).toEqual([]);
+    expect(fetcher.report().failed.map((failure) => failure.detail)).toEqual([
+      'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid keep-alive header.',
+      'Not requested: the request headers of programme "custom" cannot be sent. The HTTP client refuses them: invalid keep-alive header.',
+    ]);
+  });
+
+  test("an error of the network with a cause is still a network error and is retried", async () => {
+    const { network, fetcher } = setup();
+    network.on("https://www.example.com/a.js", () =>
+      Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+      }),
+    );
+    expect(await fetcher.get(input("https://www.example.com/a.js"))).toBeNull();
+    expect(network.requests).toHaveLength(3);
+    expect(fetcher.requestCount).toBe(3);
+    expect(fetcher.report().failed[0]?.detail).toBe("The request failed after 3 attempts: fetch failed (ECONNREFUSED)");
   });
 });
 

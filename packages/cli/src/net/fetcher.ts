@@ -76,6 +76,8 @@ export class ScopedFetcher {
   /** Hosts the tool has stopped asking, with the reason. */
   private readonly stopped = new Map<string, string>();
   private readonly refusals = new Map<string, number>();
+  /** Programmes whose request headers cannot be sent, with the reason. Nothing is requested for them. */
+  private readonly unsendable = new Map<Programme, string>();
   private readonly seen = new Set<string>();
 
   private readonly downloaded: DownloadedResource[] = [];
@@ -238,12 +240,34 @@ export class ScopedFetcher {
   /** One address: rate limit, send, and retry what may pass. */
   private async attempt(url: URL, programme: Programme, role: ResourceRequest["role"]): Promise<Attempt> {
     const host = url.hostname;
-    const headers: Record<string, string> = {
-      "User-Agent": programme.request.userAgent ?? this.userAgent,
-      Accept:
-        role === "source-map" ? "application/json, */*;q=0.1" : "application/javascript, text/javascript, */*;q=0.1",
-      ...programme.request.headers,
-    };
+    // Headers that cannot be sent as the scope file has them are not sent in some other shape.
+    // Nothing is requested, and nothing is tried again: the next attempt would end the same way.
+    const notSent = (why: string): Attempt => ({
+      ok: false,
+      failure: {
+        reason: "network-error",
+        status: null,
+        detail: `Not requested: the request headers of programme "${programme.name}" cannot be sent. ${why}`,
+      },
+    });
+    const known = this.unsendable.get(programme);
+    if (known !== undefined) return notSent(known);
+    const ownAgent = programme.request.userAgent;
+    const headers = requestHeaders(
+      [
+        // A programme that sets no user agent, or a blank one, gets the default of the tool.
+        ["User-Agent", ownAgent !== null && ownAgent.trim().length > 0 ? ownAgent : this.userAgent],
+        [
+          "Accept",
+          role === "source-map" ? "application/json, */*;q=0.1" : "application/javascript, text/javascript, */*;q=0.1",
+        ],
+      ],
+      programme.request.headers,
+    );
+    if (typeof headers === "string") {
+      this.unsendable.set(programme, headers);
+      return notSent(headers);
+    }
     let semaphore = this.semaphores.get(programme);
     if (semaphore === undefined) {
       semaphore = new Semaphore(programme.request.concurrency);
@@ -254,6 +278,7 @@ export class ScopedFetcher {
       const backoff = 1000 * 2 ** attempt * (1 + this.clock.random() * 0.25);
       const release = await semaphore.acquire();
       let response: Response;
+      let handedOver = false;
       try {
         await this.limiter.wait(host, programme.request.requestsPerSecond);
         // Another request may have got this host stopped while this one waited for its turn.
@@ -266,6 +291,7 @@ export class ScopedFetcher {
           };
         }
         this.requestCount++;
+        handedOver = true;
         this.log(`GET ${url.href}`);
         response = await this.fetchImpl(url.href, {
           method: "GET",
@@ -275,6 +301,14 @@ export class ScopedFetcher {
         });
       } catch (error) {
         release();
+        const refused = handedOver ? clientRefusal(error) : null;
+        if (refused !== null) {
+          // The HTTP client turned the request down before it sent anything, over a header it sets itself.
+          this.requestCount--;
+          const why = `The HTTP client refuses them: ${refused}.`;
+          this.unsendable.set(programme, why);
+          return notSent(why);
+        }
         const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
         if (attempt < this.retries) {
           await this.clock.sleep(backoff);
@@ -408,6 +442,61 @@ export class ScopedFetcher {
     this.failed.push({ url, reason: failure.reason, status: failure.status, detail: failure.detail, via });
     this.log(`Failed: ${url} (${failure.reason})`);
   }
+}
+
+/**
+ * The headers of one request: those of the tool, then those of the programme.
+ * Names are compared without regard to case and a later value replaces an
+ * earlier one, so no header is sent twice or merged with another.
+ *
+ * The scope file may hold any string as a value. One that cannot be sent as
+ * it is (it has a line break, for example) is not sent in some other shape:
+ * the answer is then a sentence that says what is wrong, and the caller sends
+ * nothing.
+ */
+function requestHeaders(
+  base: ReadonlyArray<readonly [name: string, value: string]>,
+  own: Readonly<Record<string, string>>,
+): Headers | string {
+  const headers = new Headers();
+  for (const [name, value] of [...base, ...Object.entries(own)]) {
+    // A header value is one line of text. The request function would drop a line break at the end without a word.
+    if (hasControlCharacter(value)) {
+      return `The value of "${name}" has a control character in it, a line break for example.`;
+    }
+    // The request function of Node drops a header of this name without a word.
+    if (name === "__proto__") return `A header named "${name}" cannot be sent.`;
+    try {
+      headers.set(name, value);
+    } catch (error) {
+      return `The value of "${name}" is refused: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  return headers;
+}
+
+/** True for any control character but the tab, which may stand inside a header value. */
+function hasControlCharacter(text: string): boolean {
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code === 0x7f || (code < 0x20 && code !== 0x09)) return true;
+  }
+  return false;
+}
+
+/**
+ * What the HTTP client says when it turns a request down before sending it,
+ * because of a header it does not let a caller set ("Keep-Alive", "Upgrade"
+ * and "Expect" in Node). Null for every other error.
+ */
+function clientRefusal(error: unknown): string | null {
+  if (!(error instanceof Error)) return null;
+  const cause = (error as { cause?: unknown }).cause;
+  if (typeof cause !== "object" || cause === null) return null;
+  const { code, message } = cause as { code?: unknown; message?: unknown };
+  if (code !== "UND_ERR_INVALID_ARG" && code !== "UND_ERR_NOT_SUPPORTED") return null;
+  if (typeof message !== "string" || !/\bheader\b/i.test(message)) return null;
+  return message;
 }
 
 /** An http or https address without credentials, or null. */

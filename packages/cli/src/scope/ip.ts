@@ -99,6 +99,11 @@ export function parseCidr(text: string): CidrResult {
   if (hostBits > 0n && (base & ((1n << hostBits) - 1n)) !== 0n) {
     return { ok: false, reason: "the address has bits set beyond the prefix length" };
   }
+  // A range of IPv4-mapped addresses is the IPv4 range it stands for, as a single mapped address is.
+  // Left as an IPv6 range it could match nothing, and an exclude written that way would exclude nothing.
+  if (version === 6 && prefix >= 96 && base >> 32n === V4_MAPPED_PREFIX) {
+    return { ok: true, cidr: { version: 4, base: base & 0xffffffffn, prefix: prefix - 96 } };
+  }
   return { ok: true, cidr: { version, base, prefix } };
 }
 

@@ -1,4 +1,4 @@
-import { parseDocument } from "yaml";
+import { isNode, isScalar, LineCounter, parseDocument, visit, type Document } from "yaml";
 import { cidrContains, parseCidr, parseIp, type Cidr, type IpAddress } from "./ip.ts";
 
 /**
@@ -13,7 +13,7 @@ export type Pattern =
   | { kind: "cidr"; cidr: Cidr };
 
 export interface RequestSettings {
-  /** Null means the default of the tool. */
+  /** Null means the default of the tool, and so does a blank value. */
   userAgent: string | null;
   headers: Record<string, string>;
   requestsPerSecond: number;
@@ -30,7 +30,7 @@ export interface Programme {
 export const DEFAULT_REQUESTS_PER_SECOND = 2;
 export const DEFAULT_CONCURRENCY = 4;
 
-/** Headers that spoof where a request comes from or who sends it. Refused when the file is loaded. */
+/** Headers that spoof where a request comes from or who sends it. Refused when the file is loaded (rule 7). */
 const SPOOFING_HEADERS = new Set([
   "x-forwarded-for",
   "x-forwarded-host",
@@ -44,6 +44,9 @@ const SPOOFING_HEADERS = new Set([
   "cf-connecting-ip",
   "via",
 ]);
+
+/** Headers the HTTP client sets itself. Refused when the file is loaded (rule 13). */
+const CLIENT_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection"]);
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
@@ -144,8 +147,11 @@ export class Scope {
   }
 }
 
+/** A YAML mapping, and nothing else that happens to be an object: not a list, a date or a set. */
 function isMapping(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  if (typeof value !== "object" || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function unknownKeys(
@@ -161,27 +167,41 @@ function unknownKeys(
   }
 }
 
+const NOT_AN_ADDRESS = "Entries are bare hosts, wildcards, IP addresses or ranges.";
+
+/**
+ * Reads one include or exclude entry: a bare host, a wildcard, an IP address
+ * or a CIDR range (rule 9). Nothing is trimmed or repaired; an entry that is
+ * anything else is an error.
+ */
 function readPattern(entry: unknown, where: string, problems: string[]): Pattern | null {
-  if (typeof entry !== "string" || entry.trim().length === 0) {
-    problems.push(`${where}: each pattern must be a non-empty string.`);
+  if (typeof entry !== "string") {
+    problems.push(`${where}: each entry must be a string.`);
     return null;
   }
-  const text = entry.trim();
   const fail = (reason: string): null => {
-    problems.push(`${where}: "${text}" ${reason}`);
+    problems.push(`${where}: ${JSON.stringify(entry)} ${reason}`);
     return null;
   };
-  if (text.includes("://"))
-    return fail("is an address. Patterns are host names, IP addresses or ranges, without a scheme or path.");
-  if (/\s/.test(text)) return fail("contains white space.");
-
-  if (text.includes("/")) {
-    const result = parseCidr(text);
-    if (!result.ok) return fail(`is not a valid range: ${result.reason}.`);
-    return { kind: "cidr", cidr: result.cidr };
+  if (entry.length === 0) return fail("is empty.");
+  if (/\s/.test(entry)) return fail(`contains white space. ${NOT_AN_ADDRESS}`);
+  if (entry.includes("://")) return fail(`has a scheme. ${NOT_AN_ADDRESS}`);
+  if (entry.includes("@")) return fail(`carries credentials. ${NOT_AN_ADDRESS}`);
+  if (entry.includes("[") || entry.includes("]")) {
+    return fail("is written with brackets. Write an IPv6 address without them.");
   }
 
-  let name = text;
+  const slash = entry.indexOf("/");
+  if (slash >= 0) {
+    const result = parseCidr(entry);
+    if (result.ok) return { kind: "cidr", cidr: result.cidr };
+    // An IP address followed by a slash is a range that is wrong (rule 10). A name followed by one has a path.
+    return parseIp(entry.slice(0, slash)) !== null
+      ? fail(`is not a valid range: ${result.reason}.`)
+      : fail(`has a path. ${NOT_AN_ADDRESS}`);
+  }
+
+  let name = entry;
   let wildcard = false;
   if (name.startsWith("*.")) {
     wildcard = true;
@@ -198,7 +218,7 @@ function readPattern(entry: unknown, where: string, problems: string[]): Pattern
     if (wildcard) return fail("puts a wildcard in front of an IP address.");
     return { kind: "ip", address };
   }
-  if (name.includes(":")) return fail("carries a port or is not a valid IPv6 address. Patterns have no port.");
+  if (name.includes(":")) return fail(`has a port, or is not a valid IPv6 address. ${NOT_AN_ADDRESS}`);
 
   const canonical = canonicalHost(name);
   if (canonical === null) return fail("is not a valid host name.");
@@ -208,14 +228,21 @@ function readPattern(entry: unknown, where: string, problems: string[]): Pattern
   return wildcard ? { kind: "wildcard", suffix: canonical.name } : { kind: "host", host: canonical.name };
 }
 
+/** include and exclude are lists of strings. A key with no value is an error, not an empty list (rule 11). */
 function readPatterns(value: unknown, where: string, required: boolean, problems: string[]): Pattern[] {
   if (value === undefined && !required) return [];
   if (!Array.isArray(value)) {
-    problems.push(`${where}: must be a list of patterns.`);
+    problems.push(
+      value === undefined
+        ? `${where}: missing. It must be a list of strings.`
+        : value === null
+          ? `${where}: has no value. It must be a list of strings.`
+          : `${where}: must be a list of strings.`,
+    );
     return [];
   }
   if (required && value.length === 0) {
-    problems.push(`${where}: must list at least one pattern.`);
+    problems.push(`${where}: must list at least one entry.`);
     return [];
   }
   const out: Pattern[] = [];
@@ -226,19 +253,11 @@ function readPatterns(value: unknown, where: string, required: boolean, problems
   return out;
 }
 
-function readPositive(value: unknown, where: string, fallback: number, problems: string[]): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    problems.push(`${where}: must be a positive number.`);
-    return fallback;
-  }
-  return value;
-}
-
 function readRequest(value: unknown, where: string, problems: string[]): RequestSettings {
   const settings: RequestSettings = {
     userAgent: null,
-    headers: {},
+    // No prototype: any valid header name is then an ordinary key, "__proto__" and "constructor" included.
+    headers: Object.create(null) as Record<string, string>,
     requestsPerSecond: DEFAULT_REQUESTS_PER_SECOND,
     concurrency: DEFAULT_CONCURRENCY,
   };
@@ -251,11 +270,8 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
 
   const userAgent = value["user_agent"];
   if (userAgent !== undefined) {
-    if (typeof userAgent !== "string" || userAgent.trim().length === 0 || /[\r\n\0]/.test(userAgent)) {
-      problems.push(`${where}.user_agent: must be a non-empty single-line string.`);
-    } else {
-      settings.userAgent = userAgent;
-    }
+    if (typeof userAgent !== "string") problems.push(`${where}.user_agent: must be a string.`);
+    else settings.userAgent = userAgent;
   }
 
   const headers = value["headers"];
@@ -264,24 +280,20 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
       problems.push(`${where}.headers: must be a mapping of header names to values.`);
     } else {
       for (const [name, headerValue] of Object.entries(headers)) {
+        // Header names are compared without regard to case.
         const lower = name.toLowerCase();
         if (SPOOFING_HEADERS.has(lower)) {
           problems.push(
             `${where}.headers: "${name}" is refused because it spoofs the origin or identity of a request.`,
           );
-        } else if (lower === "host") {
-          problems.push(
-            `${where}.headers: "${name}" is refused because it would send a request to a host the scope check never saw.`,
-          );
+        } else if (CLIENT_HEADERS.has(lower)) {
+          problems.push(`${where}.headers: "${name}" is refused because the HTTP client sets it itself.`);
         } else if (!HEADER_NAME.test(name)) {
           problems.push(`${where}.headers: "${name}" is not a valid header name.`);
-        } else if (
-          (typeof headerValue !== "string" && typeof headerValue !== "number") ||
-          /[\r\n\0]/.test(String(headerValue))
-        ) {
-          problems.push(`${where}.headers: the value of "${name}" must be a single-line string.`);
+        } else if (typeof headerValue !== "string") {
+          problems.push(`${where}.headers: the value of "${name}" must be a string. Put it in quotes.`);
         } else {
-          settings.headers[name] = String(headerValue);
+          settings.headers[name] = headerValue;
         }
       }
     }
@@ -293,48 +305,97 @@ function readRequest(value: unknown, where: string, problems: string[]): Request
       problems.push(`${where}.rate_limit: must be a mapping.`);
     } else {
       unknownKeys(rateLimit, ["requests_per_second", "concurrency"], `${where}.rate_limit`, problems);
-      settings.requestsPerSecond = readPositive(
-        rateLimit["requests_per_second"],
-        `${where}.rate_limit.requests_per_second`,
-        DEFAULT_REQUESTS_PER_SECOND,
-        problems,
-      );
-      const concurrency = readPositive(
-        rateLimit["concurrency"],
-        `${where}.rate_limit.concurrency`,
-        DEFAULT_CONCURRENCY,
-        problems,
-      );
-      // A fraction cannot be in flight; round down, never below one.
-      settings.concurrency = Math.max(1, Math.floor(concurrency));
+      // A rate may be fractional; the number of requests in flight may not (rule 14).
+      const rate = rateLimit["requests_per_second"];
+      if (rate !== undefined) {
+        if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
+          problems.push(`${where}.rate_limit.requests_per_second: must be a positive number.`);
+        } else {
+          settings.requestsPerSecond = rate;
+        }
+      }
+      const concurrency = rateLimit["concurrency"];
+      if (concurrency !== undefined) {
+        if (typeof concurrency !== "number" || !Number.isInteger(concurrency) || concurrency <= 0) {
+          problems.push(`${where}.rate_limit.concurrency: must be a positive whole number.`);
+        } else {
+          settings.concurrency = concurrency;
+        }
+      }
     }
   }
   return settings;
 }
 
 /**
+ * Every key of every mapping must be a string. A number or a truth value used
+ * as a key would otherwise be turned into text without a word, and two keys
+ * that are different in YAML (1 and "1") would become one.
+ */
+function keyProblems(document: Document, lines: LineCounter): string[] {
+  const problems: string[] = [];
+  visit(document, {
+    Pair(_index, pair) {
+      const key: unknown = pair.key;
+      if (isScalar(key) && typeof key.value === "string") return;
+      const start = isNode(key) ? key.range?.[0] : undefined;
+      const place = start === undefined ? "" : ` at line ${lines.linePos(start).line}`;
+      const written = isScalar(key) ? (key.source ?? "") : "";
+      problems.push(
+        written.length > 0
+          ? `Keys must be strings, and ${written}${place} is not one. Put it in quotes if it is meant as a name.`
+          : `Keys must be strings, and the key${place} is not one.`,
+      );
+    },
+  });
+  return problems;
+}
+
+/** The first line of a message of the YAML reader. The lines after it only show the place in the file again. */
+function firstLine(message: string): string {
+  return (message.split("\n")[0] ?? message).replace(/:$/, "");
+}
+
+const ALIAS_HINT = ' Put entries that start with "*" in quotes.';
+
+function describeYamlError(code: string, message: string): string {
+  if (code === "DUPLICATE_KEY") return `A key appears more than once in the same mapping: ${firstLine(message)}.`;
+  if (code === "MULTIPLE_DOCS") return "The file holds more than one YAML document. A scope file is a single document.";
+  const hint = code === "BAD_ALIAS" ? ALIAS_HINT : "";
+  return `The file is not valid YAML: ${firstLine(message)}.${hint}`;
+}
+
+/**
  * Parses and validates a scope file. Every problem is collected and reported
- * together. Unknown keys are errors at every level, so that a typo cannot
- * silently change what is in scope.
+ * together. The reader refuses what the shared reference refuses and repairs
+ * nothing: unknown keys, duplicate keys, keys with no value and values of the
+ * wrong type are errors at every level, so that a typo cannot silently change
+ * what is in scope, and so that a file means the same to both tools.
  */
 export function parseScope(text: string): Scope {
-  const document = parseDocument(text, { uniqueKeys: true, strict: true, prettyErrors: true });
+  const lines = new LineCounter();
+  const document = parseDocument(text, { uniqueKeys: true, strict: true, prettyErrors: true, lineCounter: lines });
   if (document.errors.length > 0) {
+    throw new ScopeError(document.errors.map((error) => describeYamlError(error.code, error.message)));
+  }
+  // What the YAML reader only warns about (a tag or a directive it does not know) is not guessed at either.
+  if (document.warnings.length > 0) {
     throw new ScopeError(
-      document.errors.map((error) => {
-        const hint = error.code === "BAD_ALIAS" ? ' Put patterns that start with "*" in quotes.' : "";
-        return `The file is not valid YAML: ${error.message.split("\n")[0] ?? error.message}${hint}`;
-      }),
+      document.warnings.map(
+        (warning) => `The file has something this tool does not read: ${firstLine(warning.message)}.`,
+      ),
     );
   }
+  const keys = keyProblems(document, lines);
+  if (keys.length > 0) throw new ScopeError(keys);
   let data: unknown;
   try {
     data = document.toJS();
   } catch (error) {
     // An unquoted "*.example.com" is read by YAML as a reference to an anchor that does not exist.
     const message = error instanceof Error ? error.message : String(error);
-    const hint = /alias/i.test(message) ? ' Put patterns that start with "*" in quotes.' : "";
-    throw new ScopeError([`The file is not valid YAML: ${message}${hint}`]);
+    const hint = message.startsWith("Unresolved alias") ? ALIAS_HINT : "";
+    throw new ScopeError([`The file is not valid YAML: ${firstLine(message)}.${hint}`]);
   }
   const problems: string[] = [];
   if (!isMapping(data))
@@ -348,6 +409,7 @@ export function parseScope(text: string): Scope {
   }
 
   const programmes: Programme[] = [];
+  const firstUse = new Map<string, number>();
   const list = data["programmes"];
   if (!Array.isArray(list) || list.length === 0) {
     problems.push("programmes: must list at least one programme.");
@@ -360,8 +422,14 @@ export function parseScope(text: string): Scope {
       }
       unknownKeys(entry, ["name", "include", "exclude", "request"], where, problems);
       const name = entry["name"];
-      if (typeof name !== "string" || name.trim().length === 0)
+      if (typeof name !== "string" || name.trim().length === 0) {
         problems.push(`${where}.name: must be a non-empty string.`);
+      } else {
+        // Output is labelled with the programme name, so two programmes cannot share one (rule 12).
+        const first = firstUse.get(name);
+        if (first === undefined) firstUse.set(name, index);
+        else problems.push(`${where}.name: "${name}" is already the name of programmes[${first}].`);
+      }
       const include = readPatterns(entry["include"], `${where}.include`, true, problems);
       const exclude = readPatterns(entry["exclude"], `${where}.exclude`, false, problems);
       const request = readRequest(entry["request"], `${where}.request`, problems);
